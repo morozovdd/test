@@ -1,0 +1,26 @@
+[project]
+name = "po-processor"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=1.0.0",
+    "docling>=2.0.0",
+    "supabase>=2.0.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "pillow>=10.0.0",
+    "rapidfuzz>=3.0.0",
+    "langfuse>=3.0.0",
+    "openinference-instrumentation-google-genai>=0.1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0"]
+stress = [
+    "rich>=13.0.0",
+    "reportlab>=4.0.0",
+    "python-docx>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["po_processor*"]

@@ -1,0 +1,312 @@
+# PO Processor
+
+Automated purchase order email processor. Takes `.eml` files with PO attachments (scanned images, PDFs, DOCX), extracts structured data via Gemini, resolves entities against a Supabase product catalog, and validates the result with business rules + Gemini cross-check.
+
+## Problem
+
+Suppliers send purchase orders as email attachments — scanned images, PDFs, Word documents. The data is messy:
+
+- SKUs may not match the catalog exactly (`SKU-13` is actually `SKU-1-3`)
+- Email body may override fields from the PO document ("push back delivery for SKU-1-3 to 02/01/2027")
+- Unknown products, changed quantities, past dates, missing fields
+- Different suppliers, different PO formats
+
+The pipeline must extract everything, match it to the right products, flag anomalies, and determine what's safe to write to the database vs. what needs human review.
+
+## Quick Start
+
+### Prerequisites
+
+- Python 3.13 (3.14 has langfuse compatibility issues)
+- [uv](https://github.com/astral-sh/uv) package manager
+- Supabase project with the schema from `task/supabase-schema.sql`
+- Gemini API key
+
+### Setup
+
+```bash
+# Create venv and install
+uv venv --python 3.13 .venv
+source .venv/bin/activate
+uv pip install -e ".[dev,stress]"
+
+# Configure credentials
+cat > .env.local << 'EOF'
+GEMINI_API_KEY=your-gemini-key
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_KEY=your-anon-key
+
+# Optional: Langfuse observability (see langfuse.md)
+LANGFUSE_PUBLIC_KEY=pk-lf-xxx
+LANGFUSE_SECRET_KEY=sk-lf-xxx
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+EOF
+```
+
+### Run
+
+```bash
+# Process a single email
+.venv/bin/python -m po_processor.main process task/sample.eml -v
+
+# With Rich terminal output
+.venv/bin/python -m po_processor.main process task/sample.eml --rich
+
+# Stress test (mock mode — no Gemini costs, 18 scenarios)
+.venv/bin/python -m po_processor.main stress-test --mode mock
+
+# Stress test (real mode — full E2E with Gemini)
+.venv/bin/python -m po_processor.main stress-test --mode real --scenarios sc01,sc02,sc03
+
+# Run tests
+.venv/bin/python -m pytest po_processor/tests/ -v
+```
+
+## Architecture
+
+### 5-Stage Pipeline
+
+```
+.eml file
+  |
+  v
+[Stage 1] Email Parser ─────── stdlib `email` module
+  |                             Extracts sender, subject, body, attachments
+  v
+[Stage 2] Format Router ────── Docling for DOCX/PPTX conversion
+  |                             Routes images/PDFs directly to Gemini
+  v
+[Stage 3] Gemini Extraction ── Single multimodal API call
+  |                             Returns structured JSON (header + line items + email overrides)
+  v
+[Stage 4] Entity Resolution ── 4-step cascade
+  |                             exact → supplier_sku → RapidFuzz fuzzy → Gemini semantic
+  v
+[Stage 5] Validation ────────── Layer 1: deterministic business rules
+  |                             Layer 2: Gemini cross-validation
+  v
+PipelineResult (JSON)
+```
+
+### Entity Resolution Cascade
+
+Each extracted SKU goes through a 4-step resolution cascade against the Supabase product catalog:
+
+| Step | Method | Example | Confidence |
+|------|--------|---------|------------|
+| 1 | **Exact match** | `SKU-1` == `product.sku` | 1.0 |
+| 2 | **Supplier SKU** | `SKU-13` → normalize → `SKU13` matches `supplier_product.supplier_sku` → `SKU-1-3` | 0.95 |
+| 3 | **RapidFuzz fuzzy** | SKU-to-SKU + title-to-title scoring (threshold: 85.0) | varies |
+| 4 | **Gemini semantic** | Sends catalog + raw SKU to Gemini for semantic matching | varies |
+| - | **Unresolved** | No match found — flagged as CRITICAL | 0.0 |
+
+### Validation Rules
+
+**Layer 1** (deterministic, always runs):
+
+| Category | Severity | Trigger |
+|----------|----------|---------|
+| `unknown_sku` | CRITICAL | SKU unresolved after all 4 cascade steps |
+| `unknown_supplier` | CRITICAL | Sender email not in supplier table |
+| `quantity_mismatch` | WARNING/CRITICAL | PO qty differs from DB; CRITICAL if >5x change |
+| `date_in_past` | WARNING | Delivery date is before today |
+| `missing_date` | WARNING | No delivery date on line |
+| `missing_price` | WARNING | No total price on line |
+| `sku_alias_resolved` | INFO | SKU matched via supplier_sku, fuzzy, or Gemini |
+| `email_override_applied` | INFO | Email body changed a field (date or quantity) |
+| `new_po_line` | INFO | Product not in existing PO lines |
+
+**Layer 2** (Gemini cross-validation): reviews all Layer 1 findings and extraction data, flags anything missed.
+
+Lines with CRITICAL findings are marked `ready_for_db = False` and require human review.
+
+## Project Structure
+
+```
+po_processor/
+├── config.py                      # Settings, env vars, Langfuse init
+├── exceptions.py                  # Custom exception hierarchy
+├── main.py                        # CLI entrypoint (process + stress-test subcommands)
+├── models/
+│   ├── database.py                # Pydantic models for Supabase tables
+│   ├── extraction.py              # ExtractionResult, ExtractedLineItem, EmailOverride
+│   ├── resolution.py              # EntityResolutionResult, ResolvedSKU, MatchType
+│   └── validation.py              # ValidationResult, ReviewItem, ReviewSeverity
+├── db/
+│   └── client.py                  # Typed Supabase wrapper (reads + writes)
+├── pipeline/
+│   ├── email_parser.py            # .eml parsing → ParsedEmail
+│   ├── format_router.py           # MIME routing, Docling conversion
+│   ├── extractor.py               # Gemini multimodal extraction
+│   ├── entity_resolver.py         # 4-step SKU resolution cascade
+│   ├── validator.py               # Business rules + Gemini cross-check
+│   └── orchestrator.py            # Pipeline coordinator
+├── prompts/
+│   ├── extraction.py              # Gemini extraction prompt template
+│   └── validation.py              # Gemini validation prompt template
+├── stress/
+│   ├── scenarios.py               # 18 edge-case scenario definitions
+│   ├── mock_generator.py          # Scenario → ExtractionResult (skip Gemini)
+│   ├── email_builder.py           # .eml assembly from scenarios
+│   ├── document_renderer.py       # PNG/PDF/DOCX PO document generation
+│   └── runner.py                  # Batch orchestrator with callbacks
+├── cli/
+│   └── display.py                 # Rich terminal output (progress bars, tables)
+└── tests/
+    ├── conftest.py                # Shared fixtures, mock DB, sample data
+    ├── test_email_parser.py       # 7 tests
+    ├── test_format_router.py      # 5 tests
+    ├── test_extractor.py          # 5 tests
+    ├── test_entity_resolver.py    # 7 tests
+    ├── test_validator.py          # 7 tests
+    ├── test_orchestrator.py       # 2 tests
+    └── test_stress.py             # 11 tests
+```
+
+## CLI Reference
+
+### `process` — Single email processing
+
+```bash
+.venv/bin/python -m po_processor.main process <eml_path> [options]
+```
+
+| Flag | Description |
+|------|-------------|
+| `-v, --verbose` | Debug logging to stderr |
+| `-o, --output FILE` | Write JSON to file instead of stdout |
+| `--model MODEL` | Override Gemini model (default: `gemini-3-flash-preview`) |
+| `--rich` | Rich terminal output with colored tables |
+
+**Backward compatibility**: `python -m po_processor.main task/sample.eml -v` still works (auto-routes to `process`).
+
+### `stress-test` — Batch stress testing
+
+```bash
+.venv/bin/python -m po_processor.main stress-test [options]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--mode {mock,real}` | `mock` skips Gemini (fast), `real` is full E2E (default: `mock`) |
+| `--seed N` | RNG seed for reproducible scenarios (default: 42) |
+| `--scenarios IDS` | Comma-separated scenario IDs (default: all 18) |
+| `--output-dir DIR` | Directory for generated .eml and document files |
+| `-v, --verbose` | Debug logging |
+| `--model MODEL` | Override Gemini model |
+
+**Mock mode** generates `ExtractionResult` objects directly from scenario definitions and injects them into the pipeline, skipping stages 2-3. Runs entity resolution and validation against the real Supabase DB. No Gemini API costs.
+
+**Real mode** renders PO documents (PNG/PDF/DOCX), builds .eml files, and runs the full pipeline including Gemini extraction.
+
+## Stress Test Scenarios
+
+18 scenarios covering all edge cases, built against the seed data:
+
+| # | ID | Tests | Format |
+|---|---|---|---|
+| 1 | `sc01_happy_path` | All exact SKUs, quantities match | PNG |
+| 2 | `sc02_sku_alias` | SKU-13 → SKU-1-3 via supplier_sku | PNG |
+| 3 | `sc03_unknown_sku` | SKU-99 not in catalog | PDF |
+| 4 | `sc04_multi_unknown_sku` | SKU-99 + SKU-88 | PNG |
+| 5 | `sc05_email_date_override` | Email overrides delivery date | DOCX |
+| 6 | `sc06_email_qty_override` | Email overrides quantity | PNG |
+| 7 | `sc07_multi_override` | Two overrides on different SKUs | PDF |
+| 8 | `sc08_qty_small_change` | +10% qty change (WARNING) | PNG |
+| 9 | `sc09_qty_large_change` | +300% qty change (WARNING) | PDF |
+| 10 | `sc10_qty_extreme` | 250x qty change (CRITICAL) | PNG |
+| 11 | `sc11_date_in_past` | All dates 2024-01-01 | DOCX |
+| 12 | `sc12_missing_all_dates` | delivery_date=None everywhere | PNG |
+| 13 | `sc13_missing_all_prices` | total_price=None everywhere | PDF |
+| 14 | `sc14_missing_titles` | title=None for all lines | PNG |
+| 15 | `sc15_unknown_sender` | unknown@random.com | PDF |
+| 16 | `sc16_new_po_line` | SKU-4 not in PO-12 | DOCX |
+| 17 | `sc17_different_po` | PO-35 from Small Supplier | PNG |
+| 18 | `sc18_kitchen_sink` | Alias + unknown + override + past date + missing price + new line | PDF |
+
+## Database Schema
+
+See `task/supabase-schema.sql` for the full schema. Key tables:
+
+```
+product            (id, sku, title)
+supplier           (id, name, email)
+purchase_order     (id, reference_num, supplier_id, delivery_date)
+purchase_order_line(id, purchase_order_id, product_id, quantity, delivery_date)
+supplier_product   (supplier_id, product_id, supplier_sku, price_per_unit)
+```
+
+Seed data includes 5 products (SKU-1 through SKU-4 + SKU-1-3), 2 suppliers, 3 POs, and supplier SKU alias `SKU13 → SKU-1-3`.
+
+## Configuration
+
+All settings are in `po_processor/config.py` as a frozen dataclass:
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `gemini_model` | `gemini-3-flash-preview` | Gemini model for extraction + validation |
+| `fuzzy_match_threshold` | `85.0` | RapidFuzz SKU matching threshold (WRatio) |
+| `fuzzy_title_threshold` | `70.0` | RapidFuzz title matching threshold |
+| `quantity_extreme_multiplier` | `5.0` | Qty change ratio above this = CRITICAL |
+| `auto_resolve_confidence` | `0.9` | Min confidence for auto-resolution |
+| `gemini_max_retries` | `3` | Max Gemini API retries |
+| `po_reference_prefix` | `PO-` | Prepended to raw PO reference for DB lookup |
+
+## Observability
+
+Langfuse integration provides LLM observability. See [langfuse.md](langfuse.md) for setup and usage.
+
+Pipeline stages are decorated with `@observe()` — when Langfuse keys are configured, every run produces a trace with nested spans and Gemini call details visible in the Langfuse dashboard. Without keys, tracing is silently disabled.
+
+## Dependencies
+
+**Core:**
+- `google-genai` — Gemini API client
+- `docling` — DOCX/PPTX to markdown conversion
+- `supabase` — Database client
+- `pydantic` — Data validation
+- `rapidfuzz` — Fuzzy string matching
+- `pillow` — Image handling
+- `langfuse` + `openinference-instrumentation-google-genai` — LLM observability
+
+**Stress testing** (`pip install -e ".[stress]"`):
+- `rich` — Terminal UI (progress bars, colored tables)
+- `reportlab` — PDF generation
+- `python-docx` — DOCX generation
+
+**Development** (`pip install -e ".[dev]"`):
+- `pytest`, `pytest-asyncio`
+
+## Tests
+
+```bash
+# All 46 tests
+.venv/bin/python -m pytest po_processor/tests/ -v
+
+# Just stress tests
+.venv/bin/python -m pytest po_processor/tests/test_stress.py -v
+
+# Specific test module
+.venv/bin/python -m pytest po_processor/tests/test_validator.py -v
+```
+
+All tests use mocked DB and Gemini clients — no real API calls, no credentials needed.
+
+## Sample Output
+
+Processing `task/sample.eml` (PO-12 from Big Supplier with scanned PO image):
+
+```
+SUMMARY: Processed 5 lines: 3 ready for DB, 2 need human review.
+Total findings: 12 (1 critical, 4 warnings, 7 info)
+
+Items needing human review:
+  [CRITICAL] SKU 'SKU-7' could not be matched to any product in the catalog
+```
+
+The pipeline correctly:
+- Resolves `SKU-13` → `SKU-1-3` via supplier_sku normalization
+- Applies the email override: `SKU-1-3` delivery date → `2027-02-01`
+- Flags `SKU-7` as unknown (CRITICAL, blocks DB write)
+- Detects quantity changes as WARNINGs
+- Detects past dates as WARNINGs

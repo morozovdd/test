@@ -1,0 +1,86 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.pyo
+*.pyd
+*.pyc
+
+# Environment
+.env
+.env.*
+.env.local
+
+# VSCode
+.vscode/
+
+# Claude
+.claude/
+
+# Pytest
+.pytest_cache/
+
+# Jupyter
+*.ipynb
+.ipynb_checkpoints/
+
+# MacOS
+.DS_Store
+
+# Build
+build/
+dist/
+
+# Archive
+archive/
+
+# Task outputs
+output.json
+
+# Supabase
+supabase-schema.sql
+
+# Test artifacts
+po_processor/tests/fixtures/
+
+# Ignore task files
+task/
+
+# Ignore database
+po_processor/db/
+
+# Ignore models
+po_processor/models/__pycache__/
+
+# Ignore pipeline
+po_processor/pipeline/__pycache__/
+
+# Ignore prompts
+po_processor/prompts/__pycache__/
+
+# Ignore test cache
+po_processor/tests/__pycache__/
+
+# Ignore egg-info
+po_processor.egg-info/
+
+# Ignore virtual environments
+.venv/
+venv/
+
+# Ignore logs
+*.log
+
+# Ignore temp files
+*.tmp
+*.temp
+
+# Ignore backups
+*.bak
+
+# Ignore editor swap files
+*.swp
+*.swo
+
+# Ignore coverage
+.coverage
+htmlcov/
