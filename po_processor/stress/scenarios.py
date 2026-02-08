@@ -5,10 +5,10 @@ that exercises specific edge cases in entity resolution and validation.
 
 Built against DB seed data:
   Products: SKU-1, SKU-2, SKU-3, SKU-4, SKU-1-3
-  Suppliers: Big Supplier (big@supplier.com), Small Supplier (small@supplier.com)
+  Suppliers: Big Supplier (big@supplier.com), Small Supplier (small@supplier.com), Domain Supplier (sales@domainsupplier.com)
   POs: PO-12 (supplier 1), PO-22 (supplier 1), PO-35 (supplier 2)
   PO-12 lines: SKU-1 qty=10000, SKU-2 qty=200, SKU-3 qty=300, SKU-1-3 qty=15000
-  Supplier SKU aliases: SKU13 → SKU-1-3 (Big Supplier)
+  Supplier SKU aliases: SKU13 → SKU-1-3 (Big Supplier), VENDOR-ALPHA-004 → SKU-4 (Big Supplier)
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ class ScenarioLineItem:
     quantity: int | None = None
     delivery_date: str | None = None  # YYYY-MM-DD
     total_price: float | None = None
+    unit_of_measure: str | None = None
     confidence: float = 0.95
 
 
@@ -49,6 +50,7 @@ class Scenario:
     sales_order_number: str | None = None
     external_reference: str | None = None
     terms: str | None = "DAP"
+    currency: str | None = None
     document_format: str = "png"  # "png", "pdf", "docx"
     expected_categories: list[str] = field(default_factory=list)
 
@@ -411,6 +413,77 @@ def _build_scenarios(rng: random.Random) -> list[Scenario]:
             "new_po_line",
             "email_override_applied",
         ],
+    ))
+
+    # ── sc19: Zero-overlap SKU (supplier_sku alias) ────────
+    scenarios.append(Scenario(
+        id="sc19_zero_overlap_sku",
+        name="Zero-Overlap SKU",
+        description="Supplier uses 'VENDOR-ALPHA-004' for SKU-4, zero lexical overlap, resolved via supplier_sku mapping.",
+        sender="Big Supplier <big@supplier.com>",
+        subject="Purchase Order - PO-12",
+        body="Attached revised PO.",
+        po_reference="12",
+        document_format="png",
+        line_items=[
+            ScenarioLineItem(sku_raw="SKU-1", title="PRODUCT ONE", quantity=10000, delivery_date="2027-06-15", total_price=10000.00),
+            ScenarioLineItem(sku_raw="VENDOR-ALPHA-004", title="Internal test product v2", quantity=500, delivery_date="2027-06-15", total_price=500.00),
+        ],
+        expected_categories=["sku_alias_resolved"],
+    ))
+
+    # ── sc20: Supplier domain match ──────────────────────────
+    scenarios.append(Scenario(
+        id="sc20_supplier_domain_match",
+        name="Supplier Domain Match",
+        description="Sender 'logistics@domainsupplier.com' resolved by domain fallback (not exact email match).",
+        sender="Logistics Dept <logistics@domainsupplier.com>",
+        subject="Purchase Order - PO-12",
+        body="Attached PO from logistics department.",
+        po_reference="12",
+        document_format="pdf",
+        line_items=[
+            ScenarioLineItem(sku_raw="SKU-1", title="PRODUCT ONE", quantity=10000, delivery_date="2027-06-15", total_price=10000.00),
+        ],
+        expected_categories=["supplier_domain_match"],
+    ))
+
+    # ── sc21: UOM present with mismatch ──────────────────────
+    scenarios.append(Scenario(
+        id="sc21_uom_present",
+        name="UOM Present (Mixed)",
+        description="Lines with mixed UOMs ('pcs' + 'kg'), triggers uom_mismatch WARNING.",
+        sender="Big Supplier <big@supplier.com>",
+        subject="Purchase Order - PO-12",
+        body="Attached PO with mixed units.",
+        po_reference="12",
+        currency="USD",
+        document_format="png",
+        line_items=[
+            ScenarioLineItem(sku_raw="SKU-1", title="PRODUCT ONE", quantity=10000, delivery_date="2027-06-15", total_price=10000.00, unit_of_measure="pcs"),
+            ScenarioLineItem(sku_raw="SKU-2", title="PRODUCT TWO", quantity=200, delivery_date="2027-06-15", total_price=200.00, unit_of_measure="kg"),
+        ],
+        expected_categories=["uom_mismatch"],
+    ))
+
+    # ── sc22: Embedding resolution ───────────────────────────
+    # In mock mode (no real embedding model), PROD-ONE-GLOBAL will be UNRESOLVED.
+    # Embedding resolution is tested in unit tests with mocked cache.
+    # In real mode with embeddings, it resolves via similarity to SKU-1.
+    scenarios.append(Scenario(
+        id="sc22_embedding_resolution",
+        name="Embedding Resolution",
+        description="SKU 'PROD-ONE-GLOBAL' with title 'Product One Global Version' — no exact/supplier/fuzzy match, tests embedding similarity step.",
+        sender="Big Supplier <big@supplier.com>",
+        subject="Purchase Order - PO-12",
+        body="Attached PO with alternate product names.",
+        po_reference="12",
+        document_format="png",
+        line_items=[
+            ScenarioLineItem(sku_raw="SKU-1", title="PRODUCT ONE", quantity=10000, delivery_date="2027-06-15", total_price=10000.00),
+            ScenarioLineItem(sku_raw="PROD-ONE-GLOBAL", title="Product One Global Version", quantity=500, delivery_date="2027-06-15", total_price=500.00),
+        ],
+        expected_categories=["unknown_sku"],
     ))
 
     return scenarios

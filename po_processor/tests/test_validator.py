@@ -195,3 +195,100 @@ def test_full_validate(sample_extraction, sample_resolution, mock_db):
     # 4 lines ready (SKU-13, SKU-1, SKU-2, SKU-3), 1 needs review (SKU-7)
     assert result.lines_ready == 4
     assert result.lines_need_review == 1
+
+
+# ── UOM validation tests ─────────────────────────────────
+
+
+def test_layer1_missing_uom(mock_db):
+    """INFO finding for null UOM."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=100,
+                delivery_date="2027-06-15", total_price=100.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(sender_email="big@supplier.com", resolved_supplier_id=1, resolved_supplier_name="Big Supplier"),
+        purchase_order=ResolvedPurchaseOrder(raw_reference="12", resolved_reference="PO-12", resolved_po_id=1),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1", match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, findings = _run_layer1(extraction, resolution, mock_db, settings)
+    uom_findings = [f for f in findings if f.category == "missing_uom"]
+    assert len(uom_findings) == 1
+    assert uom_findings[0].severity == ReviewSeverity.INFO
+
+
+def test_layer1_uom_mismatch(mock_db):
+    """WARNING for mixed UOMs across lines."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=100,
+                delivery_date="2027-06-15", total_price=100.0,
+                unit_of_measure="pcs", confidence=0.95,
+            ),
+            ExtractedLineItem(
+                line_number=2, sku_raw="SKU-2", quantity=200,
+                delivery_date="2027-06-15", total_price=200.0,
+                unit_of_measure="kg", confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(sender_email="big@supplier.com", resolved_supplier_id=1, resolved_supplier_name="Big Supplier"),
+        purchase_order=ResolvedPurchaseOrder(raw_reference="12", resolved_reference="PO-12", resolved_po_id=1),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1", match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+            ResolvedSKU(raw_sku="SKU-2", resolved_product_id=2, resolved_product_sku="SKU-2", match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, findings = _run_layer1(extraction, resolution, mock_db, settings)
+    uom_findings = [f for f in findings if f.category == "uom_mismatch"]
+    assert len(uom_findings) == 1
+    assert uom_findings[0].severity == ReviewSeverity.WARNING
+
+
+# ── Supplier domain match validation test ─────────────────
+
+
+def test_layer1_supplier_domain_match(mock_db):
+    """WARNING for domain-only supplier match."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=100,
+                delivery_date="2027-06-15", total_price=100.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="logistics@supplier.com",
+            resolved_supplier_id=1,
+            resolved_supplier_name="Big Supplier",
+            match_confidence=0.85,
+            match_type="domain",
+        ),
+        purchase_order=ResolvedPurchaseOrder(raw_reference="12", resolved_reference="PO-12", resolved_po_id=1),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1", match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    _, findings = _run_layer1(extraction, resolution, mock_db, settings)
+    domain_findings = [f for f in findings if f.category == "supplier_domain_match"]
+    assert len(domain_findings) == 1
+    assert domain_findings[0].severity == ReviewSeverity.WARNING

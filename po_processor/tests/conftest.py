@@ -60,6 +60,7 @@ def sample_suppliers() -> list[Supplier]:
     return [
         Supplier(id=1, name="Big Supplier", email="big@supplier.com"),
         Supplier(id=2, name="Small Supplier", email="small@supplier.com"),
+        Supplier(id=3, name="Domain Supplier", email="sales@domainsupplier.com"),
     ]
 
 
@@ -91,6 +92,7 @@ def sample_supplier_products() -> list[SupplierProduct]:
         SupplierProduct(supplier_id=1, product_id=1, supplier_sku=None, price_per_unit=1.0),
         SupplierProduct(supplier_id=1, product_id=2, supplier_sku=None, price_per_unit=1.0),
         SupplierProduct(supplier_id=1, product_id=3, supplier_sku=None, price_per_unit=1.0),
+        SupplierProduct(supplier_id=1, product_id=4, supplier_sku="VENDOR-ALPHA-004", price_per_unit=1.5),
         SupplierProduct(supplier_id=1, product_id=5, supplier_sku="SKU13", price_per_unit=2.0),
         SupplierProduct(supplier_id=2, product_id=1, supplier_sku=None, price_per_unit=1.0),
     ]
@@ -144,6 +146,8 @@ def mock_db(
         return [sp for sp in sample_supplier_products if sp.supplier_id == supplier_id]
 
     db.get_supplier_products.side_effect = get_supplier_products
+
+    db.upsert_supplier_product = MagicMock(return_value=None)
 
     return db
 

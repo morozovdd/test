@@ -136,8 +136,14 @@ def test_full_pipeline_mock(mock_supabase_factory, mock_gemini_factory, mock_db,
     # Set up mock Supabase (mock_db from conftest)
     mock_supabase_factory.return_value = MagicMock()
 
-    # Patch DBClient to return our mock_db
-    with patch("po_processor.pipeline.orchestrator.DBClient", return_value=mock_db):
+    # Patch DBClient and embedding cache to prevent real model loading
+    with (
+        patch("po_processor.pipeline.orchestrator.DBClient", return_value=mock_db),
+        patch(
+            "po_processor.pipeline.embedding_cache.ProductEmbeddingCache",
+            side_effect=RuntimeError("embedding disabled in test"),
+        ),
+    ):
         eml_path = create_sample_eml(tmp_path / "test.eml")
         result = run_pipeline(eml_path)
 
@@ -181,7 +187,13 @@ def test_pipeline_json_report_structure(mock_supabase_factory, mock_gemini_facto
     mock_gemini_factory.return_value = _make_mock_gemini_client()
     mock_supabase_factory.return_value = MagicMock()
 
-    with patch("po_processor.pipeline.orchestrator.DBClient", return_value=mock_db):
+    with (
+        patch("po_processor.pipeline.orchestrator.DBClient", return_value=mock_db),
+        patch(
+            "po_processor.pipeline.embedding_cache.ProductEmbeddingCache",
+            side_effect=RuntimeError("embedding disabled in test"),
+        ),
+    ):
         eml_path = create_sample_eml(tmp_path / "test.eml")
         result = run_pipeline(eml_path)
 

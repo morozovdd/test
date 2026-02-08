@@ -133,6 +133,23 @@ def run_pipeline(
         supabase_client = get_supabase_client(settings)
         db = DBClient(supabase_client)
 
+        # Build embedding cache for semantic SKU resolution
+        embedding_cache = None
+        try:
+            from pathlib import Path as _Path
+            from po_processor.pipeline.embedding_cache import ProductEmbeddingCache
+            products = db.get_all_products()
+            all_supplier_products = db.get_all_supplier_products()
+            cache_dir = _Path(settings.embedding_cache_dir) if settings.embedding_cache_dir else None
+            embedding_cache = ProductEmbeddingCache(
+                model_name=settings.embedding_model,
+                cache_dir=cache_dir,
+            )
+            embedding_cache.build(products, supplier_products=all_supplier_products)
+            logger.info("Embedding cache ready with %d products", len(products))
+        except Exception as e:
+            logger.warning("Embedding cache unavailable, falling back to full Gemini: %s", e)
+
         gemini_client = get_gemini_client(settings)
         resolution = resolve_entities(
             extraction=extraction,
@@ -140,6 +157,7 @@ def run_pipeline(
             db=db,
             client=gemini_client,
             settings=settings,
+            embedding_cache=embedding_cache,
         )
         result.resolution = resolution
         logger.info(

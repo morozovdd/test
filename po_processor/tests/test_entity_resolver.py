@@ -6,18 +6,21 @@ from unittest.mock import MagicMock
 import pytest
 
 from po_processor.config import Settings
+from po_processor.models.database import Supplier, SupplierProduct
 from po_processor.models.extraction import (
     EmailOverride,
     ExtractionResult,
     ExtractedLineItem,
     ExtractedPOHeader,
 )
-from po_processor.models.resolution import MatchType
+from po_processor.models.resolution import MatchType, ResolvedSKU
 from po_processor.pipeline.entity_resolver import (
     _normalize_sku,
     _resolve_sku_exact,
     _resolve_sku_fuzzy,
     _resolve_sku_supplier,
+    _resolve_supplier_by_domain,
+    _write_back_supplier_sku,
     resolve_entities,
 )
 
@@ -136,3 +139,197 @@ def test_resolve_entities_full(mock_db, sample_products, sample_supplier_product
 
     # SKU-7 should be unresolved (no product in DB)
     assert result.skus[2].match_type == MatchType.UNRESOLVED
+
+
+# ── Domain-based supplier matching tests ──────────────────
+
+
+def test_supplier_domain_match():
+    """Single domain match resolves with confidence 0.85."""
+    suppliers = [
+        Supplier(id=1, name="Big Supplier", email="big@bigsupplier.com"),
+        Supplier(id=2, name="Small Supplier", email="small@smallsupplier.com"),
+    ]
+    result = _resolve_supplier_by_domain("logistics@bigsupplier.com", suppliers)
+    assert result is not None
+    assert result.resolved_supplier_id == 1
+    assert result.resolved_supplier_name == "Big Supplier"
+    assert result.match_confidence == 0.85
+    assert result.match_type == "domain"
+
+
+def test_supplier_domain_ambiguous():
+    """Multiple suppliers same domain → no resolve."""
+    suppliers = [
+        Supplier(id=1, name="Dept A", email="a@shared.com"),
+        Supplier(id=2, name="Dept B", email="b@shared.com"),
+    ]
+    result = _resolve_supplier_by_domain("unknown@shared.com", suppliers)
+    assert result is None
+
+
+def test_supplier_domain_no_match():
+    """Unknown domain returns None."""
+    suppliers = [
+        Supplier(id=1, name="Big Supplier", email="big@bigsupplier.com"),
+    ]
+    result = _resolve_supplier_by_domain("user@unknown-corp.com", suppliers)
+    assert result is None
+
+
+# ── Embedding resolution tests ────────────────────────────
+
+
+def test_resolve_sku_embedding():
+    """Embedding similarity returns correct product via mocked cache."""
+    from po_processor.models.database import Product
+    from po_processor.pipeline.entity_resolver import _resolve_sku_embedding
+
+    settings = Settings()
+
+    mock_cache = MagicMock()
+    product = Product(id=1, sku="SKU-1", title="PRODUCT ONE | GLOBAL VERSION")
+    mock_cache.find_similar.return_value = [(1, 0.85)]
+    mock_cache.get_products.return_value = [product]
+
+    result = _resolve_sku_embedding("PROD-ONE", "Product One", mock_cache, settings)
+    assert result is not None
+    assert result.resolved_product_id == 1
+    assert result.match_type == MatchType.EMBEDDING
+    assert result.match_confidence == 0.85
+
+
+def test_resolve_sku_embedding_below_threshold():
+    """Embedding similarity below threshold returns None."""
+    from po_processor.pipeline.entity_resolver import _resolve_sku_embedding
+
+    settings = Settings()
+
+    mock_cache = MagicMock()
+    mock_cache.find_similar.return_value = [(1, 0.5)]  # below 0.7 threshold
+
+    result = _resolve_sku_embedding("UNKNOWN", None, mock_cache, settings)
+    assert result is None
+
+
+def test_embedding_cache_build_and_query(tmp_path):
+    """Cache builds and finds similar products (with mocked model)."""
+    from po_processor.models.database import Product
+    import numpy as np
+
+    mock_model = MagicMock()
+    # Simulate 3 products with 4-dim embeddings
+    mock_model.encode = MagicMock(side_effect=[
+        np.array([
+            [0.9, 0.1, 0.0, 0.0],  # product 1
+            [0.0, 0.9, 0.1, 0.0],  # product 2
+            [0.0, 0.0, 0.9, 0.1],  # product 3
+        ]),
+        np.array([0.85, 0.15, 0.0, 0.0]),  # query (similar to product 1)
+    ])
+
+    from pathlib import Path
+    from po_processor.pipeline.embedding_cache import ProductEmbeddingCache
+    cache = ProductEmbeddingCache.__new__(ProductEmbeddingCache)
+    cache._model = mock_model
+    cache._model_name = "mock"
+    cache._cache_dir = Path(tmp_path) / ".embedding_cache"
+    cache._embeddings = None
+    cache._product_ids = []
+    cache._products_by_id = {}
+
+    products = [
+        Product(id=1, sku="SKU-1", title="Product One"),
+        Product(id=2, sku="SKU-2", title="Product Two"),
+        Product(id=3, sku="SKU-3", title="Product Three"),
+    ]
+    cache.build(products)
+    assert len(cache._product_ids) == 3
+
+    results = cache.find_similar("SKU-1", "Product One", top_n=2)
+    assert len(results) == 2
+    # Product 1 should be most similar
+    assert results[0][0] == 1
+    assert results[0][1] > 0.7
+
+
+# ── Write-back tests ─────────────────────────────────────
+
+
+def test_write_back_gemini_sku():
+    """Successful write-back for Gemini semantic match."""
+    settings = Settings()
+    mock_db = MagicMock()
+    mock_db.upsert_supplier_product.return_value = None
+
+    resolved = ResolvedSKU(
+        raw_sku="VENDOR-X-1",
+        resolved_product_id=1,
+        resolved_product_sku="SKU-1",
+        match_type=MatchType.GEMINI_SEMANTIC,
+        match_confidence=0.8,
+        match_explanation="Gemini match",
+    )
+
+    _write_back_supplier_sku(resolved, supplier_id=1, supplier_products=[], db=mock_db, settings=settings)
+    mock_db.upsert_supplier_product.assert_called_once_with(
+        supplier_id=1, product_id=1, supplier_sku="VENDOR-X-1"
+    )
+
+
+def test_write_back_skipped_for_exact():
+    """Exact match does not trigger write-back."""
+    settings = Settings()
+    mock_db = MagicMock()
+
+    resolved = ResolvedSKU(
+        raw_sku="SKU-1",
+        resolved_product_id=1,
+        resolved_product_sku="SKU-1",
+        match_type=MatchType.EXACT,
+        match_confidence=1.0,
+        match_explanation="Exact match",
+    )
+
+    _write_back_supplier_sku(resolved, supplier_id=1, supplier_products=[], db=mock_db, settings=settings)
+    mock_db.upsert_supplier_product.assert_not_called()
+
+
+def test_write_back_skipped_low_confidence():
+    """Below threshold does not trigger write-back."""
+    settings = Settings()
+    mock_db = MagicMock()
+
+    resolved = ResolvedSKU(
+        raw_sku="VENDOR-X-1",
+        resolved_product_id=1,
+        resolved_product_sku="SKU-1",
+        match_type=MatchType.GEMINI_SEMANTIC,
+        match_confidence=0.5,  # below 0.7
+        match_explanation="Low confidence Gemini match",
+    )
+
+    _write_back_supplier_sku(resolved, supplier_id=1, supplier_products=[], db=mock_db, settings=settings)
+    mock_db.upsert_supplier_product.assert_not_called()
+
+
+def test_write_back_skipped_existing_supplier_sku():
+    """Don't overwrite existing supplier_sku alias."""
+    settings = Settings()
+    mock_db = MagicMock()
+
+    resolved = ResolvedSKU(
+        raw_sku="NEW-ALIAS",
+        resolved_product_id=1,
+        resolved_product_sku="SKU-1",
+        match_type=MatchType.EMBEDDING,
+        match_confidence=0.85,
+        match_explanation="Embedding match",
+    )
+
+    existing_sp = [
+        SupplierProduct(supplier_id=1, product_id=1, supplier_sku="OLD-ALIAS", price_per_unit=1.0),
+    ]
+
+    _write_back_supplier_sku(resolved, supplier_id=1, supplier_products=existing_sp, db=mock_db, settings=settings)
+    mock_db.upsert_supplier_product.assert_not_called()

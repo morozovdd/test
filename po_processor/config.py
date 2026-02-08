@@ -38,6 +38,15 @@ class Settings:
     fuzzy_match_threshold: float = 85.0
     fuzzy_title_threshold: float = 70.0
 
+    # Embedding resolution settings
+    embedding_model: str = "intfloat/e5-base-v2"
+    embedding_top_n: int = 30
+    embedding_similarity_threshold: float = 0.7
+    embedding_cache_dir: str = ""  # empty = default (.embedding_cache in project root)
+
+    # Write-back threshold for Gemini/embedding resolutions
+    gemini_writeback_min_confidence: float = 0.7
+
     # Validation thresholds
     auto_resolve_confidence: float = 0.9
     quantity_extreme_multiplier: float = 5.0

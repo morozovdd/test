@@ -89,6 +89,18 @@ def _run_layer1(
                 suggested_action="Manually verify sender and assign supplier",
             )
         )
+    elif resolution.supplier.match_type == "domain":
+        review_items.append(
+            ReviewItem(
+                severity=ReviewSeverity.WARNING,
+                category="supplier_domain_match",
+                description=(
+                    f"Supplier '{resolution.supplier.resolved_supplier_name}' matched by email domain only "
+                    f"(sender: '{resolution.supplier.sender_email}', confidence: {resolution.supplier.match_confidence:.2f})"
+                ),
+                suggested_action="Verify this is the correct supplier",
+            )
+        )
 
     today = date.today()
 
@@ -102,6 +114,7 @@ def _run_layer1(
             delivery_date=line.delivery_date,
             total_price=line.total_price,
             title=line.title,
+            unit_of_measure=line.unit_of_measure,
             ready_for_db=True,  # Will be set to False if critical issues found
         )
 
@@ -122,7 +135,7 @@ def _run_layer1(
             vline.ready_for_db = False
 
         # ── Check: SKU alias resolved ─────────────────────
-        elif sku_resolution.match_type in (MatchType.SUPPLIER_SKU, MatchType.FUZZY_NORMALIZED, MatchType.GEMINI_SEMANTIC):
+        elif sku_resolution.match_type in (MatchType.SUPPLIER_SKU, MatchType.FUZZY_NORMALIZED, MatchType.EMBEDDING, MatchType.GEMINI_SEMANTIC):
             line_reviews.append(
                 ReviewItem(
                     severity=ReviewSeverity.INFO,
@@ -252,6 +265,18 @@ def _run_layer1(
                 )
             )
 
+        # ── Check: Missing UOM ───────────────────────────
+        if line.unit_of_measure is None:
+            line_reviews.append(
+                ReviewItem(
+                    severity=ReviewSeverity.INFO,
+                    category="missing_uom",
+                    description=f"No unit of measure for line {line.line_number} (SKU: {line.sku_raw})",
+                    line_number=line.line_number,
+                    raw_sku=line.sku_raw,
+                )
+            )
+
         # ── Check: New PO line (product not in existing PO) ──
         if (
             sku_resolution.resolved_product_id
@@ -274,6 +299,18 @@ def _run_layer1(
         vline.review_items = line_reviews
         review_items.extend(line_reviews)
         validated_lines.append(vline)
+
+    # ── Cross-line check: UOM mismatch ────────────────────
+    uoms = {vl.unit_of_measure for vl in validated_lines if vl.unit_of_measure}
+    if len(uoms) > 1:
+        review_items.append(
+            ReviewItem(
+                severity=ReviewSeverity.WARNING,
+                category="uom_mismatch",
+                description=f"Multiple units of measure across lines: {', '.join(sorted(uoms))}",
+                suggested_action="Verify that mixed UOMs are intentional",
+            )
+        )
 
     return validated_lines, review_items
 

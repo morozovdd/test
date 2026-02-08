@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from typing import TYPE_CHECKING
 
 from google import genai
 from google.genai import types
@@ -19,8 +20,11 @@ from rapidfuzz import fuzz, process
 
 from po_processor.config import Settings
 from po_processor.db.client import DBClient
-from po_processor.models.database import Product, SupplierProduct
+from po_processor.models.database import Product, Supplier, SupplierProduct
 from po_processor.models.extraction import ExtractionResult
+
+if TYPE_CHECKING:
+    from po_processor.pipeline.embedding_cache import ProductEmbeddingCache
 try:
     from langfuse import observe
 except Exception:
@@ -42,6 +46,39 @@ logger = logging.getLogger(__name__)
 def _normalize_sku(sku: str) -> str:
     """Normalize a SKU by removing all non-alphanumeric characters and uppercasing."""
     return re.sub(r"[^A-Z0-9]", "", sku.upper())
+
+
+def _resolve_supplier_by_domain(
+    sender_email: str,
+    suppliers: list[Supplier],
+) -> ResolvedSupplier | None:
+    """Fallback supplier match: compare sender email domain against supplier email domains."""
+    sender_domain = sender_email.rsplit("@", 1)[-1].lower()
+
+    matches: list[Supplier] = []
+    for s in suppliers:
+        supplier_domain = s.email.rsplit("@", 1)[-1].lower()
+        if supplier_domain == sender_domain:
+            matches.append(s)
+
+    if len(matches) == 1:
+        s = matches[0]
+        logger.info("Supplier resolved by domain '%s' → %s", sender_domain, s.name)
+        return ResolvedSupplier(
+            sender_email=sender_email,
+            resolved_supplier_id=s.id,
+            resolved_supplier_name=s.name,
+            match_confidence=0.85,
+            match_type="domain",
+        )
+
+    if len(matches) > 1:
+        logger.warning(
+            "Ambiguous domain match for '%s': %d suppliers share domain '%s'",
+            sender_email, len(matches), sender_domain,
+        )
+
+    return None
 
 
 def _resolve_sku_exact(
@@ -179,14 +216,59 @@ def _resolve_sku_fuzzy(
     return None
 
 
+def _resolve_sku_embedding(
+    raw_sku: str,
+    raw_title: str | None,
+    embedding_cache: "ProductEmbeddingCache",
+    settings: Settings,
+) -> ResolvedSKU | None:
+    """Step 3.5: Embedding similarity match."""
+    results = embedding_cache.find_similar(raw_sku, raw_title, top_n=1)
+    if not results:
+        return None
+
+    product_id, similarity = results[0]
+    if similarity >= settings.embedding_similarity_threshold:
+        products = embedding_cache.get_products([product_id])
+        if products:
+            product = products[0]
+            return ResolvedSKU(
+                raw_sku=raw_sku,
+                resolved_product_id=product.id,
+                resolved_product_sku=product.sku,
+                match_type=MatchType.EMBEDDING,
+                match_confidence=round(similarity, 3),
+                match_explanation=(
+                    f"Embedding similarity match: '{raw_sku}' → '{product.sku}' "
+                    f"(similarity={similarity:.3f})"
+                ),
+            )
+    return None
+
+
 def _resolve_sku_gemini(
     raw_sku: str,
     raw_title: str | None,
     products: list[Product],
     client: genai.Client,
     settings: Settings,
+    embedding_cache: "ProductEmbeddingCache | None" = None,
 ) -> ResolvedSKU | None:
-    """Step 4: Gemini semantic fallback for unresolved SKUs."""
+    """Step 4: Gemini semantic fallback for unresolved SKUs.
+
+    If embedding_cache is available, uses top-N candidates instead of full catalog.
+    """
+    # Pre-filter candidates using embedding similarity if available
+    if embedding_cache is not None:
+        candidates_with_scores = embedding_cache.find_similar(
+            raw_sku, raw_title, top_n=settings.embedding_top_n
+        )
+        candidate_ids = {pid for pid, _ in candidates_with_scores}
+        candidate_products = [p for p in products if p.id in candidate_ids]
+        # If we got candidates, use them; otherwise fall back to full catalog
+        if candidate_products:
+            products = candidate_products
+
     catalog = "\n".join(
         f"  - id={p.id}, sku='{p.sku}', title='{p.title}'" for p in products
     )
@@ -240,6 +322,57 @@ If no confident match exists, respond with:
                 return None
 
 
+def _write_back_supplier_sku(
+    resolved_sku: ResolvedSKU,
+    supplier_id: int | None,
+    supplier_products: list[SupplierProduct],
+    db: DBClient,
+    settings: Settings,
+) -> None:
+    """Write learned SKU alias back to supplier_product table.
+
+    Only writes when:
+    - match_type is GEMINI_SEMANTIC or EMBEDDING
+    - supplier is known
+    - confidence >= threshold
+    - product resolved
+    - no existing supplier_product row with a non-null supplier_sku for this pair
+    """
+    if resolved_sku.match_type not in (MatchType.GEMINI_SEMANTIC, MatchType.EMBEDDING):
+        return
+    if supplier_id is None or resolved_sku.resolved_product_id is None:
+        return
+    if resolved_sku.match_confidence < settings.gemini_writeback_min_confidence:
+        return
+
+    # Check if existing row already has a supplier_sku
+    for sp in supplier_products:
+        if (
+            sp.supplier_id == supplier_id
+            and sp.product_id == resolved_sku.resolved_product_id
+            and sp.supplier_sku is not None
+        ):
+            logger.debug(
+                "Skipping write-back: existing supplier_sku '%s' for product %d",
+                sp.supplier_sku, resolved_sku.resolved_product_id,
+            )
+            return
+
+    try:
+        db.upsert_supplier_product(
+            supplier_id=supplier_id,
+            product_id=resolved_sku.resolved_product_id,
+            supplier_sku=resolved_sku.raw_sku,
+        )
+        logger.info(
+            "Write-back: saved supplier_sku '%s' → product %d (supplier %d, confidence=%.2f)",
+            resolved_sku.raw_sku, resolved_sku.resolved_product_id,
+            supplier_id, resolved_sku.match_confidence,
+        )
+    except Exception as e:
+        logger.warning("Write-back failed (non-fatal): %s", e)
+
+
 @observe(name="entity_resolution")
 def resolve_entities(
     extraction: ExtractionResult,
@@ -247,6 +380,7 @@ def resolve_entities(
     db: DBClient,
     client: genai.Client,
     settings: Settings,
+    embedding_cache: ProductEmbeddingCache | None = None,
 ) -> EntityResolutionResult:
     """Run the full entity resolution pipeline."""
     # Load all reference data from DB
@@ -261,7 +395,14 @@ def resolve_entities(
             resolved_supplier.resolved_supplier_id = s.id
             resolved_supplier.resolved_supplier_name = s.name
             resolved_supplier.match_confidence = 1.0
+            resolved_supplier.match_type = "exact"
             break
+
+    # Fallback: domain-based matching
+    if resolved_supplier.resolved_supplier_id is None:
+        domain_result = _resolve_supplier_by_domain(sender_email, suppliers)
+        if domain_result:
+            resolved_supplier = domain_result
 
     # Filter supplier_products to matched supplier
     supplier_products = []
@@ -314,8 +455,16 @@ def resolve_entities(
             resolved_skus.append(result)
             continue
 
-        # Step 4: Gemini semantic fallback
-        result = _resolve_sku_gemini(raw_sku, line.title, products, client, settings)
+        # Step 3.5: Embedding similarity match
+        if embedding_cache is not None:
+            result = _resolve_sku_embedding(raw_sku, line.title, embedding_cache, settings)
+            if result:
+                logger.info("SKU '%s' → embedding match → %s (conf=%.3f)", raw_sku, result.resolved_product_sku, result.match_confidence)
+                resolved_skus.append(result)
+                continue
+
+        # Step 4: Gemini semantic fallback (pre-filtered by embeddings if available)
+        result = _resolve_sku_gemini(raw_sku, line.title, products, client, settings, embedding_cache)
         if result:
             logger.info("SKU '%s' → Gemini semantic match → %s", raw_sku, result.resolved_product_sku)
             resolved_skus.append(result)
@@ -332,6 +481,16 @@ def resolve_entities(
                 match_confidence=0.0,
                 match_explanation=f"No match found for SKU '{raw_sku}' in any resolution step",
             )
+        )
+
+    # ── Write-back learned aliases ────────────────────────────
+    for rsku in resolved_skus:
+        _write_back_supplier_sku(
+            rsku,
+            resolved_supplier.resolved_supplier_id,
+            supplier_products,
+            db,
+            settings,
         )
 
     return EntityResolutionResult(

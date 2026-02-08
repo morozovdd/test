@@ -11,6 +11,7 @@ class MatchType(str, Enum):
     EXACT = "exact"
     SUPPLIER_SKU = "supplier_sku"
     FUZZY_NORMALIZED = "fuzzy_normalized"
+    EMBEDDING = "embedding"
     GEMINI_SEMANTIC = "gemini_semantic"
     UNRESOLVED = "unresolved"
 
@@ -35,6 +36,7 @@ class ResolvedSupplier(BaseModel):
     resolved_supplier_id: int | None = None
     resolved_supplier_name: str | None = None
     match_confidence: float = 1.0
+    match_type: str = "exact"
 
 
 class ResolvedPurchaseOrder(BaseModel):

@@ -12,6 +12,8 @@ dependencies = [
     "rapidfuzz>=3.0.0",
     "langfuse>=3.0.0",
     "openinference-instrumentation-google-genai>=0.1.0",
+    "sentence-transformers>=3.0.0",
+    "numpy>=1.26.0",
 ]
 
 [project.optional-dependencies]

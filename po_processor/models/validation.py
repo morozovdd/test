@@ -34,6 +34,7 @@ class ValidatedLineItem(BaseModel):
     delivery_date: str | None = None
     total_price: float | None = None
     title: str | None = None
+    unit_of_measure: str | None = None
     ready_for_db: bool = False
     review_items: list[ReviewItem] = Field(default_factory=list)
 

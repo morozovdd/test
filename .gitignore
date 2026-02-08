@@ -84,3 +84,6 @@ venv/
 # Ignore coverage
 .coverage
 htmlcov/
+
+# Embedding cache
+.embedding_cache/

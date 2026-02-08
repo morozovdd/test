@@ -16,6 +16,9 @@ class ExtractedPOHeader(BaseModel):
         None, description="External purchasing reference, e.g. '43123'"
     )
     terms: str | None = Field(None, description="Delivery/payment terms, e.g. 'DAP'")
+    currency: str | None = Field(
+        None, description="Currency code, e.g. 'USD', 'EUR', 'GBP'"
+    )
 
 
 class ExtractedLineItem(BaseModel):
@@ -28,6 +31,9 @@ class ExtractedLineItem(BaseModel):
     )
     total_price: float | None = Field(
         None, description="Total price, null if empty or '-'"
+    )
+    unit_of_measure: str | None = Field(
+        None, description="Unit of measure, e.g. 'pcs', 'kg', 'liters'"
     )
     confidence: float = Field(
         ..., ge=0.0, le=1.0, description="Extraction confidence 0.0-1.0"

@@ -76,7 +76,7 @@ def test_mock_generator_parsed_email():
 
 @pytest.fixture
 def _patch_pipeline(mock_db):
-    """Patch DB and Gemini clients for mock pipeline runs."""
+    """Patch DB, Gemini clients, and embedding cache for mock pipeline runs."""
     mock_gemini = MagicMock()
     mock_gemini.models.generate_content.return_value = MagicMock(
         text='{"findings": []}'
@@ -86,6 +86,10 @@ def _patch_pipeline(mock_db):
         patch("po_processor.pipeline.orchestrator.get_supabase_client") as mock_supa,
         patch("po_processor.pipeline.orchestrator.get_gemini_client", return_value=mock_gemini),
         patch("po_processor.pipeline.orchestrator.DBClient", return_value=mock_db),
+        patch(
+            "po_processor.pipeline.embedding_cache.ProductEmbeddingCache",
+            side_effect=RuntimeError("embedding disabled in test"),
+        ),
     ):
         yield
 

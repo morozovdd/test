@@ -52,7 +52,7 @@ EOF
 # With Rich terminal output
 .venv/bin/python -m po_processor.main process task/sample.eml --rich
 
-# Stress test (mock mode — no Gemini costs, 18 scenarios)
+# Stress test (mock mode — no Gemini costs, 22 scenarios)
 .venv/bin/python -m po_processor.main stress-test --mode mock
 
 # Stress test (real mode — full E2E with Gemini)
@@ -78,9 +78,13 @@ EOF
   v
 [Stage 3] Gemini Extraction ── Single multimodal API call
   |                             Returns structured JSON (header + line items + email overrides)
+  |                             Extracts UOM per line and currency from PO header
   v
-[Stage 4] Entity Resolution ── 4-step cascade
-  |                             exact → supplier_sku → RapidFuzz fuzzy → Gemini semantic
+[Stage 4] Entity Resolution ── 6-step cascade with self-learning
+  |                             exact → supplier_sku → fuzzy → embedding → Gemini semantic
+  |                             Embedding cache: local e5-base-v2 model, disk-cached
+  |                             Domain-based supplier fallback when exact email fails
+  |                             Write-back: saves learned SKU aliases to DB for future use
   v
 [Stage 5] Validation ────────── Layer 1: deterministic business rules
   |                             Layer 2: Gemini cross-validation
@@ -90,15 +94,20 @@ PipelineResult (JSON)
 
 ### Entity Resolution Cascade
 
-Each extracted SKU goes through a 4-step resolution cascade against the Supabase product catalog:
+Each extracted SKU goes through a 6-step resolution cascade against the Supabase product catalog:
 
 | Step | Method | Example | Confidence |
 |------|--------|---------|------------|
 | 1 | **Exact match** | `SKU-1` == `product.sku` | 1.0 |
 | 2 | **Supplier SKU** | `SKU-13` → normalize → `SKU13` matches `supplier_product.supplier_sku` → `SKU-1-3` | 0.95 |
 | 3 | **RapidFuzz fuzzy** | SKU-to-SKU + title-to-title scoring (threshold: 85.0) | varies |
-| 4 | **Gemini semantic** | Sends catalog + raw SKU to Gemini for semantic matching | varies |
+| 4 | **Embedding similarity** | Local `intfloat/e5-base-v2` model, cosine similarity ≥ 0.7 auto-resolves | varies |
+| 5 | **Gemini semantic** | Sends embedding top-N candidates (not full catalog) to Gemini | varies |
 | - | **Unresolved** | No match found — flagged as CRITICAL | 0.0 |
+
+**Supplier resolution** also has a fallback: if the sender email doesn't match any supplier exactly, the pipeline extracts the domain and looks for a single supplier on that domain (confidence 0.85).
+
+**Self-learning**: When a SKU is resolved via embedding or Gemini (confidence ≥ 0.7), the alias is written back to `supplier_product` so future emails resolve it instantly via step 2. Learned aliases are also baked into the embedding passage text, improving semantic matching over time.
 
 ### Validation Rules
 
@@ -106,15 +115,18 @@ Each extracted SKU goes through a 4-step resolution cascade against the Supabase
 
 | Category | Severity | Trigger |
 |----------|----------|---------|
-| `unknown_sku` | CRITICAL | SKU unresolved after all 4 cascade steps |
+| `unknown_sku` | CRITICAL | SKU unresolved after all 6 cascade steps |
 | `unknown_supplier` | CRITICAL | Sender email not in supplier table |
 | `quantity_mismatch` | WARNING/CRITICAL | PO qty differs from DB; CRITICAL if >5x change |
 | `date_in_past` | WARNING | Delivery date is before today |
 | `missing_date` | WARNING | No delivery date on line |
 | `missing_price` | WARNING | No total price on line |
-| `sku_alias_resolved` | INFO | SKU matched via supplier_sku, fuzzy, or Gemini |
+| `uom_mismatch` | WARNING | Multiple different units of measure across lines |
+| `supplier_domain_match` | WARNING | Supplier resolved by domain only (not exact email) |
+| `sku_alias_resolved` | INFO | SKU matched via supplier_sku, fuzzy, embedding, or Gemini |
 | `email_override_applied` | INFO | Email body changed a field (date or quantity) |
 | `new_po_line` | INFO | Product not in existing PO lines |
+| `missing_uom` | INFO | No unit of measure on line |
 
 **Layer 2** (Gemini cross-validation): reviews all Layer 1 findings and extraction data, flags anything missed.
 
@@ -129,23 +141,24 @@ po_processor/
 ├── main.py                        # CLI entrypoint (process + stress-test subcommands)
 ├── models/
 │   ├── database.py                # Pydantic models for Supabase tables
-│   ├── extraction.py              # ExtractionResult, ExtractedLineItem, EmailOverride
-│   ├── resolution.py              # EntityResolutionResult, ResolvedSKU, MatchType
+│   ├── extraction.py              # ExtractionResult, ExtractedLineItem (+UOM), EmailOverride
+│   ├── resolution.py              # EntityResolutionResult, ResolvedSKU, MatchType (6 types)
 │   └── validation.py              # ValidationResult, ReviewItem, ReviewSeverity
 ├── db/
-│   └── client.py                  # Typed Supabase wrapper (reads + writes)
+│   └── client.py                  # Typed Supabase wrapper (reads + writes + alias upsert)
 ├── pipeline/
 │   ├── email_parser.py            # .eml parsing → ParsedEmail
 │   ├── format_router.py           # MIME routing, Docling conversion
 │   ├── extractor.py               # Gemini multimodal extraction
-│   ├── entity_resolver.py         # 4-step SKU resolution cascade
+│   ├── embedding_cache.py         # Product embedding cache (e5-base-v2, disk-cached)
+│   ├── entity_resolver.py         # 6-step SKU resolution cascade + write-back
 │   ├── validator.py               # Business rules + Gemini cross-check
 │   └── orchestrator.py            # Pipeline coordinator
 ├── prompts/
 │   ├── extraction.py              # Gemini extraction prompt template
 │   └── validation.py              # Gemini validation prompt template
 ├── stress/
-│   ├── scenarios.py               # 18 edge-case scenario definitions
+│   ├── scenarios.py               # 22 edge-case scenario definitions
 │   ├── mock_generator.py          # Scenario → ExtractionResult (skip Gemini)
 │   ├── email_builder.py           # .eml assembly from scenarios
 │   ├── document_renderer.py       # PNG/PDF/DOCX PO document generation
@@ -157,8 +170,8 @@ po_processor/
     ├── test_email_parser.py       # 7 tests
     ├── test_format_router.py      # 5 tests
     ├── test_extractor.py          # 5 tests
-    ├── test_entity_resolver.py    # 7 tests
-    ├── test_validator.py          # 7 tests
+    ├── test_entity_resolver.py    # 18 tests (incl. embedding, domain, write-back)
+    ├── test_validator.py          # 11 tests (incl. UOM, domain match)
     ├── test_orchestrator.py       # 2 tests
     └── test_stress.py             # 11 tests
 ```
@@ -190,7 +203,7 @@ po_processor/
 |------|-------------|
 | `--mode {mock,real}` | `mock` skips Gemini (fast), `real` is full E2E (default: `mock`) |
 | `--seed N` | RNG seed for reproducible scenarios (default: 42) |
-| `--scenarios IDS` | Comma-separated scenario IDs (default: all 18) |
+| `--scenarios IDS` | Comma-separated scenario IDs (default: all 22) |
 | `--output-dir DIR` | Directory for generated .eml and document files |
 | `-v, --verbose` | Debug logging |
 | `--model MODEL` | Override Gemini model |
@@ -201,7 +214,7 @@ po_processor/
 
 ## Stress Test Scenarios
 
-18 scenarios covering all edge cases, built against the seed data:
+22 scenarios covering all edge cases, built against the seed data:
 
 | # | ID | Tests | Format |
 |---|---|---|---|
@@ -223,6 +236,10 @@ po_processor/
 | 16 | `sc16_new_po_line` | SKU-4 not in PO-12 | DOCX |
 | 17 | `sc17_different_po` | PO-35 from Small Supplier | PNG |
 | 18 | `sc18_kitchen_sink` | Alias + unknown + override + past date + missing price + new line | PDF |
+| 19 | `sc19_zero_overlap_sku` | VENDOR-ALPHA-004 → SKU-4 via supplier_sku (zero lexical overlap) | PNG |
+| 20 | `sc20_supplier_domain_match` | Supplier resolved by domain fallback | PNG |
+| 21 | `sc21_uom_present` | Mixed UOMs (pcs + kg) → uom_mismatch WARNING | PNG |
+| 22 | `sc22_embedding_resolution` | PROD-ONE-GLOBAL → embedding similarity (real mode only) | PNG |
 
 ## Database Schema
 
@@ -236,7 +253,7 @@ purchase_order_line(id, purchase_order_id, product_id, quantity, delivery_date)
 supplier_product   (supplier_id, product_id, supplier_sku, price_per_unit)
 ```
 
-Seed data includes 5 products (SKU-1 through SKU-4 + SKU-1-3), 2 suppliers, 3 POs, and supplier SKU alias `SKU13 → SKU-1-3`.
+Seed data includes 5 products (SKU-1 through SKU-4 + SKU-1-3), 3 suppliers, 3 POs, and supplier SKU aliases (`SKU13 → SKU-1-3`, `VENDOR-ALPHA-004 → SKU-4`).
 
 ## Configuration
 
@@ -247,6 +264,11 @@ All settings are in `po_processor/config.py` as a frozen dataclass:
 | `gemini_model` | `gemini-3-flash-preview` | Gemini model for extraction + validation |
 | `fuzzy_match_threshold` | `85.0` | RapidFuzz SKU matching threshold (WRatio) |
 | `fuzzy_title_threshold` | `70.0` | RapidFuzz title matching threshold |
+| `embedding_model` | `intfloat/e5-base-v2` | Sentence-transformer model for embedding resolution |
+| `embedding_top_n` | `30` | Number of embedding candidates to consider |
+| `embedding_similarity_threshold` | `0.7` | Cosine similarity threshold for auto-resolve via embedding |
+| `embedding_cache_dir` | `""` (auto) | Disk cache directory for embeddings (default: `.embedding_cache/`) |
+| `gemini_writeback_min_confidence` | `0.7` | Min confidence to write-back learned SKU alias to DB |
 | `quantity_extreme_multiplier` | `5.0` | Qty change ratio above this = CRITICAL |
 | `auto_resolve_confidence` | `0.9` | Min confidence for auto-resolution |
 | `gemini_max_retries` | `3` | Max Gemini API retries |
@@ -266,6 +288,8 @@ Pipeline stages are decorated with `@observe()` — when Langfuse keys are confi
 - `supabase` — Database client
 - `pydantic` — Data validation
 - `rapidfuzz` — Fuzzy string matching
+- `sentence-transformers` — Local embedding model (e5-base-v2) for semantic SKU resolution
+- `numpy` — Embedding similarity computation
 - `pillow` — Image handling
 - `langfuse` + `openinference-instrumentation-google-genai` — LLM observability
 
@@ -280,7 +304,7 @@ Pipeline stages are decorated with `@observe()` — when Langfuse keys are confi
 ## Tests
 
 ```bash
-# All 46 tests
+# All 59 tests
 .venv/bin/python -m pytest po_processor/tests/ -v
 
 # Just stress tests

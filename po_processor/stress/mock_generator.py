@@ -31,6 +31,7 @@ def scenario_to_extraction(scenario: Scenario) -> ExtractionResult:
         purchasing_reference=scenario.po_reference,
         external_reference=scenario.external_reference,
         terms=scenario.terms,
+        currency=scenario.currency,
     )
 
     line_items = [
@@ -41,6 +42,7 @@ def scenario_to_extraction(scenario: Scenario) -> ExtractionResult:
             quantity=item.quantity,
             delivery_date=item.delivery_date,
             total_price=item.total_price,
+            unit_of_measure=item.unit_of_measure,
             confidence=item.confidence,
         )
         for i, item in enumerate(scenario.line_items)
