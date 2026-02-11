@@ -31,8 +31,12 @@ class ParsedEmail:
 
 def _extract_email_address(from_header: str) -> str:
     """Extract bare email address from a From header like 'Name <email@example.com>'."""
-    if "<" in from_header and ">" in from_header:
-        return from_header.split("<")[1].split(">")[0].strip().lower()
+    from email.utils import parseaddr
+
+    _, addr = parseaddr(from_header)
+    if addr:
+        return addr.strip().lower()
+    # Fallback: treat entire header as email
     return from_header.strip().lower()
 
 

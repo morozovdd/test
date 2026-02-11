@@ -72,6 +72,8 @@ def run_pipeline(
     eml_path: str | Path,
     settings: Settings | None = None,
     extraction_override: ExtractionResult | None = None,
+    embedding_cache: object | None = None,
+    skip_writeback: bool = False,
 ) -> PipelineResult:
     """Run the full PO processing pipeline on an .eml file.
 
@@ -85,6 +87,8 @@ def run_pipeline(
     Args:
         extraction_override: Pre-built ExtractionResult to use instead of running
             stages 2-3. Used by mock stress tests to skip Gemini calls.
+        embedding_cache: Pre-built ProductEmbeddingCache to reuse across calls.
+            If None, a new cache is built. Avoids re-loading the model each time.
     """
     settings = settings or Settings()
 
@@ -133,22 +137,24 @@ def run_pipeline(
         supabase_client = get_supabase_client(settings)
         db = DBClient(supabase_client)
 
-        # Build embedding cache for semantic SKU resolution
-        embedding_cache = None
-        try:
-            from pathlib import Path as _Path
-            from po_processor.pipeline.embedding_cache import ProductEmbeddingCache
-            products = db.get_all_products()
-            all_supplier_products = db.get_all_supplier_products()
-            cache_dir = _Path(settings.embedding_cache_dir) if settings.embedding_cache_dir else None
-            embedding_cache = ProductEmbeddingCache(
-                model_name=settings.embedding_model,
-                cache_dir=cache_dir,
-            )
-            embedding_cache.build(products, supplier_products=all_supplier_products)
-            logger.info("Embedding cache ready with %d products", len(products))
-        except Exception as e:
-            logger.warning("Embedding cache unavailable, falling back to full Gemini: %s", e)
+        # Build embedding cache for semantic SKU resolution (reuse if provided)
+        if embedding_cache is None:
+            try:
+                from pathlib import Path as _Path
+                from po_processor.pipeline.embedding_cache import ProductEmbeddingCache
+                products = db.get_all_products()
+                all_supplier_products = db.get_all_supplier_products()
+                cache_dir = _Path(settings.embedding_cache_dir) if settings.embedding_cache_dir else None
+                embedding_cache = ProductEmbeddingCache(
+                    model_name=settings.embedding_model,
+                    cache_dir=cache_dir,
+                )
+                embedding_cache.build(products, supplier_products=all_supplier_products)
+                logger.info("Embedding cache ready with %d products", len(products))
+            except Exception as e:
+                logger.warning("Embedding cache unavailable, falling back to full Gemini: %s", e)
+        else:
+            logger.info("Reusing pre-built embedding cache")
 
         gemini_client = get_gemini_client(settings)
         resolution = resolve_entities(
@@ -158,6 +164,7 @@ def run_pipeline(
             client=gemini_client,
             settings=settings,
             embedding_cache=embedding_cache,
+            skip_writeback=skip_writeback,
         )
         result.resolution = resolution
         logger.info(

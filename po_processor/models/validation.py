@@ -13,6 +13,22 @@ class ReviewSeverity(str, Enum):
     CRITICAL = "critical"
 
 
+class ActionType(str, Enum):
+    CREATE_PO = "create_po"
+    CREATE_LINE = "create_line"
+    UPDATE_QTY = "update_qty"
+    UPDATE_DATE = "update_date"
+    NO_CHANGE = "no_change"
+    REVIEW = "review"
+
+
+class ProposedAction(BaseModel):
+    action: ActionType
+    description: str
+    line_number: int | None = None
+    sku: str | None = None
+
+
 class ReviewItem(BaseModel):
     severity: ReviewSeverity
     category: str = Field(
@@ -45,6 +61,7 @@ class ValidationResult(BaseModel):
     po_reference: str | None = None
     validated_lines: list[ValidatedLineItem] = Field(default_factory=list)
     review_items: list[ReviewItem] = Field(default_factory=list)
+    proposed_actions: list[ProposedAction] = Field(default_factory=list)
     summary: str = ""
     lines_ready: int = 0
     lines_need_review: int = 0

@@ -87,3 +87,6 @@ htmlcov/
 
 # Embedding cache
 .embedding_cache/
+
+# Red team results
+redteam_results/

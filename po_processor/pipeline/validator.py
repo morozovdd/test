@@ -24,6 +24,8 @@ from po_processor.models.resolution import (
     ResolvedSKU,
 )
 from po_processor.models.validation import (
+    ActionType,
+    ProposedAction,
     ReviewItem,
     ReviewSeverity,
     ValidatedLineItem,
@@ -80,7 +82,8 @@ def _run_layer1(
     overrides = _apply_email_overrides(extraction)
 
     # Check supplier match
-    if resolution.supplier.resolved_supplier_id is None:
+    supplier_unknown = resolution.supplier.resolved_supplier_id is None
+    if supplier_unknown:
         review_items.append(
             ReviewItem(
                 severity=ReviewSeverity.CRITICAL,
@@ -104,6 +107,16 @@ def _run_layer1(
 
     today = date.today()
 
+    if len(extraction.line_items) != len(resolution.skus):
+        logger.error(
+            "Line items / SKU resolution length mismatch: %d vs %d",
+            len(extraction.line_items), len(resolution.skus),
+        )
+        raise ValueError(
+            f"Extraction has {len(extraction.line_items)} line items but resolution has "
+            f"{len(resolution.skus)} SKUs — cannot proceed with validation"
+        )
+
     for line, sku_resolution in zip(extraction.line_items, resolution.skus):
         vline = ValidatedLineItem(
             line_number=line.line_number,
@@ -120,6 +133,10 @@ def _run_layer1(
 
         line_reviews: list[ReviewItem] = []
 
+        # ── Check: Unknown supplier blocks all lines ─────
+        if supplier_unknown:
+            vline.ready_for_db = False
+
         # ── Check: Unknown SKU ────────────────────────────
         if sku_resolution.match_type == MatchType.UNRESOLVED:
             line_reviews.append(
@@ -135,7 +152,7 @@ def _run_layer1(
             vline.ready_for_db = False
 
         # ── Check: SKU alias resolved ─────────────────────
-        elif sku_resolution.match_type in (MatchType.SUPPLIER_SKU, MatchType.FUZZY_NORMALIZED, MatchType.EMBEDDING, MatchType.GEMINI_SEMANTIC):
+        elif sku_resolution.match_type in (MatchType.SUPPLIER_SKU, MatchType.FUZZY_NORMALIZED, MatchType.GEMINI_SEMANTIC):
             line_reviews.append(
                 ReviewItem(
                     severity=ReviewSeverity.INFO,
@@ -150,43 +167,7 @@ def _run_layer1(
                 )
             )
 
-        # ── Check: Quantity changes ───────────────────────
-        if sku_resolution.resolved_product_id and line.quantity is not None:
-            existing = existing_by_product.get(sku_resolution.resolved_product_id, [])
-            if existing:
-                # Sum all existing lines for this product
-                db_total_qty = sum(el.quantity for el in existing)
-
-                if db_total_qty != line.quantity:
-                    ratio = line.quantity / db_total_qty if db_total_qty > 0 else float("inf")
-
-                    if ratio > settings.quantity_extreme_multiplier or (ratio < 1 / settings.quantity_extreme_multiplier and ratio > 0):
-                        severity = ReviewSeverity.CRITICAL
-                        desc_suffix = f" — EXTREME change (ratio={ratio:.1f}x), possible data entry error"
-                    else:
-                        severity = ReviewSeverity.WARNING
-                        change_pct = ((line.quantity - db_total_qty) / db_total_qty) * 100
-                        desc_suffix = f" — PO revision ({change_pct:+.0f}%)"
-
-                    line_reviews.append(
-                        ReviewItem(
-                            severity=severity,
-                            category="quantity_mismatch",
-                            description=(
-                                f"SKU '{sku_resolution.resolved_product_sku}': "
-                                f"DB qty={db_total_qty} → PO qty={line.quantity}"
-                                f"{desc_suffix}"
-                            ),
-                            line_number=line.line_number,
-                            raw_sku=line.sku_raw,
-                            suggested_action=f"Update quantity from {db_total_qty} to {line.quantity}" if severity == ReviewSeverity.WARNING else "Verify quantity with supplier before updating",
-                        )
-                    )
-
-                    if severity == ReviewSeverity.CRITICAL:
-                        vline.ready_for_db = False
-
-        # ── Check: Email overrides ────────────────────────
+        # ── Apply: Email overrides (before mismatch checks) ──
         # Try matching by resolved SKU or raw SKU
         sku_keys = [line.sku_raw]
         if sku_resolution.resolved_product_sku:
@@ -213,6 +194,42 @@ def _run_layer1(
                         )
                     )
                 break  # Only apply overrides once
+
+        # ── Check: Quantity changes (uses post-override qty) ──
+        if sku_resolution.resolved_product_id and vline.quantity is not None:
+            existing = existing_by_product.get(sku_resolution.resolved_product_id, [])
+            if existing:
+                # Sum all existing lines for this product
+                db_total_qty = sum(el.quantity for el in existing)
+
+                if db_total_qty != vline.quantity:
+                    ratio = vline.quantity / db_total_qty if db_total_qty > 0 else float("inf")
+
+                    if ratio > settings.quantity_extreme_multiplier or (ratio < 1 / settings.quantity_extreme_multiplier and ratio > 0):
+                        severity = ReviewSeverity.CRITICAL
+                        desc_suffix = f" — EXTREME change (ratio={ratio:.1f}x), possible data entry error"
+                    else:
+                        severity = ReviewSeverity.WARNING
+                        change_pct = ((vline.quantity - db_total_qty) / db_total_qty) * 100
+                        desc_suffix = f" — PO revision ({change_pct:+.0f}%)"
+
+                    line_reviews.append(
+                        ReviewItem(
+                            severity=severity,
+                            category="quantity_mismatch",
+                            description=(
+                                f"SKU '{sku_resolution.resolved_product_sku}': "
+                                f"DB qty={db_total_qty} → PO qty={vline.quantity}"
+                                f"{desc_suffix}"
+                            ),
+                            line_number=line.line_number,
+                            raw_sku=line.sku_raw,
+                            suggested_action=f"Update quantity from {db_total_qty} to {vline.quantity}" if severity == ReviewSeverity.WARNING else "Verify quantity with supplier before updating",
+                        )
+                    )
+
+                    if severity == ReviewSeverity.CRITICAL:
+                        vline.ready_for_db = False
 
         # ── Check: Date in past ───────────────────────────
         check_date = vline.delivery_date  # Use potentially overridden date
@@ -315,6 +332,113 @@ def _run_layer1(
     return validated_lines, review_items
 
 
+def _generate_actions(
+    validated_lines: list[ValidatedLineItem],
+    resolution: EntityResolutionResult,
+    db: DBClient,
+) -> list[ProposedAction]:
+    """Generate proposed DB actions by comparing validated lines against current DB state."""
+    actions: list[ProposedAction] = []
+
+    po_is_new = resolution.purchase_order.resolved_po_id is None
+    supplier_name = resolution.supplier.resolved_supplier_name or "unknown supplier"
+    po_ref = resolution.purchase_order.resolved_reference or resolution.purchase_order.raw_reference or "?"
+
+    # If PO doesn't exist in DB, propose creating it
+    if po_is_new and resolution.supplier.resolved_supplier_id is not None:
+        actions.append(ProposedAction(
+            action=ActionType.CREATE_PO,
+            description=f"Create {po_ref} for {supplier_name}",
+        ))
+
+    # Get existing PO lines for comparison
+    existing_lines: list[PurchaseOrderLine] = []
+    if resolution.purchase_order.resolved_po_id:
+        existing_lines = db.get_po_lines(resolution.purchase_order.resolved_po_id)
+
+    existing_by_product: dict[int, list[PurchaseOrderLine]] = {}
+    for el in existing_lines:
+        existing_by_product.setdefault(el.product_id, []).append(el)
+
+    for vline in validated_lines:
+        # Lines that need review (not ready for DB)
+        if not vline.ready_for_db:
+            reason = "unknown product" if vline.resolved_product_id is None else "needs review"
+            actions.append(ProposedAction(
+                action=ActionType.REVIEW,
+                description=f"Resolve {vline.raw_sku}: {reason}",
+                line_number=vline.line_number,
+                sku=vline.raw_sku,
+            ))
+            continue
+
+        sku_label = vline.resolved_product_sku or vline.raw_sku
+
+        # New PO → all resolved lines are creates
+        if po_is_new:
+            parts = [f"qty: {vline.quantity:,}" if vline.quantity is not None else None]
+            if vline.delivery_date:
+                parts.append(f"date: {vline.delivery_date}")
+            detail = ", ".join(p for p in parts if p)
+            actions.append(ProposedAction(
+                action=ActionType.CREATE_LINE,
+                description=f"Add {sku_label} ({detail}) to {po_ref}",
+                line_number=vline.line_number,
+                sku=sku_label,
+            ))
+            continue
+
+        # Existing PO — check if product exists in current lines
+        existing = existing_by_product.get(vline.resolved_product_id, []) if vline.resolved_product_id else []
+
+        if not existing:
+            # Product not in existing PO lines → new line
+            parts = [f"qty: {vline.quantity:,}" if vline.quantity is not None else None]
+            if vline.delivery_date:
+                parts.append(f"date: {vline.delivery_date}")
+            detail = ", ".join(p for p in parts if p)
+            actions.append(ProposedAction(
+                action=ActionType.CREATE_LINE,
+                description=f"Add {sku_label} ({detail}) to {po_ref}",
+                line_number=vline.line_number,
+                sku=sku_label,
+            ))
+            continue
+
+        # Product exists — compare qty and date
+        db_total_qty = sum(el.quantity for el in existing)
+        db_date = str(existing[0].delivery_date) if existing[0].delivery_date else None
+
+        has_qty_change = vline.quantity is not None and vline.quantity != db_total_qty
+        has_date_change = vline.delivery_date is not None and vline.delivery_date != db_date
+
+        if has_qty_change:
+            actions.append(ProposedAction(
+                action=ActionType.UPDATE_QTY,
+                description=f"Update {sku_label} qty: {db_total_qty:,} \u2192 {vline.quantity:,}",
+                line_number=vline.line_number,
+                sku=sku_label,
+            ))
+
+        if has_date_change:
+            actions.append(ProposedAction(
+                action=ActionType.UPDATE_DATE,
+                description=f"Update {sku_label} date: {db_date or 'none'} \u2192 {vline.delivery_date}",
+                line_number=vline.line_number,
+                sku=sku_label,
+            ))
+
+        if not has_qty_change and not has_date_change:
+            actions.append(ProposedAction(
+                action=ActionType.NO_CHANGE,
+                description=f"{sku_label}: no changes needed",
+                line_number=vline.line_number,
+                sku=sku_label,
+            ))
+
+    return actions
+
+
 def _run_layer2(
     extraction: ExtractionResult,
     resolution: EntityResolutionResult,
@@ -407,13 +531,24 @@ def validate(
     # Merge findings — Layer 2 findings are additive (new or disagreements)
     all_findings = layer1_findings + layer2_findings
 
-    # Re-evaluate line readiness based on all findings
+    # Re-evaluate line readiness based on Layer 2 findings
+    global_l2_criticals = [
+        f for f in layer2_findings
+        if f.severity == ReviewSeverity.CRITICAL and f.line_number is None
+    ]
     for vline in validated_lines:
-        # Check if any CRITICAL findings were added by Layer 2 for this line
+        # Per-line CRITICAL findings from Layer 2
         for f in layer2_findings:
             if f.line_number == vline.line_number and f.severity == ReviewSeverity.CRITICAL:
                 vline.ready_for_db = False
                 vline.review_items.append(f)
+        # Global CRITICAL findings (line_number=None) block all lines
+        if global_l2_criticals:
+            vline.ready_for_db = False
+
+    # Generate proposed actions AFTER Layer 2 readiness re-evaluation
+    proposed_actions = _generate_actions(validated_lines, resolution, db)
+    logger.info("Generated %d proposed actions", len(proposed_actions))
 
     lines_ready = sum(1 for vl in validated_lines if vl.ready_for_db)
     lines_need_review = sum(1 for vl in validated_lines if not vl.ready_for_db)
@@ -424,6 +559,7 @@ def validate(
         po_reference=resolution.purchase_order.resolved_reference,
         validated_lines=validated_lines,
         review_items=all_findings,
+        proposed_actions=proposed_actions,
         summary=(
             f"Processed {len(validated_lines)} lines: "
             f"{lines_ready} ready for DB, {lines_need_review} need human review. "

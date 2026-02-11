@@ -18,6 +18,7 @@ from po_processor.pipeline.entity_resolver import (
     _normalize_sku,
     _resolve_sku_exact,
     _resolve_sku_fuzzy,
+    _resolve_sku_gemini,
     _resolve_sku_supplier,
     _resolve_supplier_by_domain,
     _write_back_supplier_sku,
@@ -177,41 +178,6 @@ def test_supplier_domain_no_match():
     assert result is None
 
 
-# ── Embedding resolution tests ────────────────────────────
-
-
-def test_resolve_sku_embedding():
-    """Embedding similarity returns correct product via mocked cache."""
-    from po_processor.models.database import Product
-    from po_processor.pipeline.entity_resolver import _resolve_sku_embedding
-
-    settings = Settings()
-
-    mock_cache = MagicMock()
-    product = Product(id=1, sku="SKU-1", title="PRODUCT ONE | GLOBAL VERSION")
-    mock_cache.find_similar.return_value = [(1, 0.85)]
-    mock_cache.get_products.return_value = [product]
-
-    result = _resolve_sku_embedding("PROD-ONE", "Product One", mock_cache, settings)
-    assert result is not None
-    assert result.resolved_product_id == 1
-    assert result.match_type == MatchType.EMBEDDING
-    assert result.match_confidence == 0.85
-
-
-def test_resolve_sku_embedding_below_threshold():
-    """Embedding similarity below threshold returns None."""
-    from po_processor.pipeline.entity_resolver import _resolve_sku_embedding
-
-    settings = Settings()
-
-    mock_cache = MagicMock()
-    mock_cache.find_similar.return_value = [(1, 0.5)]  # below 0.7 threshold
-
-    result = _resolve_sku_embedding("UNKNOWN", None, mock_cache, settings)
-    assert result is None
-
-
 def test_embedding_cache_build_and_query(tmp_path):
     """Cache builds and finds similar products (with mocked model)."""
     from po_processor.models.database import Product
@@ -322,9 +288,9 @@ def test_write_back_skipped_existing_supplier_sku():
         raw_sku="NEW-ALIAS",
         resolved_product_id=1,
         resolved_product_sku="SKU-1",
-        match_type=MatchType.EMBEDDING,
+        match_type=MatchType.GEMINI_SEMANTIC,
         match_confidence=0.85,
-        match_explanation="Embedding match",
+        match_explanation="Gemini match",
     )
 
     existing_sp = [
@@ -333,3 +299,79 @@ def test_write_back_skipped_existing_supplier_sku():
 
     _write_back_supplier_sku(resolved, supplier_id=1, supplier_products=existing_sp, db=mock_db, settings=settings)
     mock_db.upsert_supplier_product.assert_not_called()
+
+
+# ── Gemini validation tests (Fix #3) ──────────────────────
+
+
+def test_gemini_rejects_hallucinated_product_id(sample_products):
+    """Gemini returning a non-existent product_id should return None."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps({
+        "product_id": 999,  # Does not exist in catalog
+        "product_sku": "SKU-FAKE",
+        "confidence": 0.95,
+        "explanation": "Hallucinated match",
+    })
+    mock_client.models.generate_content.return_value = mock_response
+
+    settings = Settings()
+    result = _resolve_sku_gemini("MYSTERY-SKU", "Mystery Product", sample_products, mock_client, settings)
+    assert result is None
+
+
+def test_gemini_rejects_low_confidence(sample_products):
+    """Gemini returning confidence below auto_resolve_confidence should return None."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps({
+        "product_id": 1,
+        "product_sku": "SKU-1",
+        "confidence": 0.5,  # Below default 0.9 threshold
+        "explanation": "Weak match",
+    })
+    mock_client.models.generate_content.return_value = mock_response
+
+    settings = Settings()
+    result = _resolve_sku_gemini("MAYBE-SKU", "Maybe Product", sample_products, mock_client, settings)
+    assert result is None
+
+
+def test_gemini_accepts_valid_high_confidence(sample_products):
+    """Gemini returning valid product_id with high confidence should succeed."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps({
+        "product_id": 1,
+        "product_sku": "SKU-1",
+        "confidence": 0.95,
+        "explanation": "Strong semantic match",
+    })
+    mock_client.models.generate_content.return_value = mock_response
+
+    settings = Settings()
+    result = _resolve_sku_gemini("VENDOR-SKU-1", "Product One Global", sample_products, mock_client, settings)
+    assert result is not None
+    assert result.resolved_product_id == 1
+    assert result.match_confidence == 0.95
+
+
+def test_gemini_uses_canonical_sku_not_llm_output(sample_products):
+    """P2: resolved_product_sku must come from catalog, not LLM response."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps({
+        "product_id": 1,
+        "product_sku": "sku-1-WRONG",  # LLM returns wrong SKU string
+        "confidence": 0.95,
+        "explanation": "Matched",
+    })
+    mock_client.models.generate_content.return_value = mock_response
+
+    settings = Settings()
+    result = _resolve_sku_gemini("VENDOR-X", "Some Product", sample_products, mock_client, settings)
+    assert result is not None
+    assert result.resolved_product_id == 1
+    # Must be canonical "SKU-1" from catalog, not "sku-1-WRONG" from LLM
+    assert result.resolved_product_sku == "SKU-1"

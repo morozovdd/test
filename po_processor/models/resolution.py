@@ -11,7 +11,6 @@ class MatchType(str, Enum):
     EXACT = "exact"
     SUPPLIER_SKU = "supplier_sku"
     FUZZY_NORMALIZED = "fuzzy_normalized"
-    EMBEDDING = "embedding"
     GEMINI_SEMANTIC = "gemini_semantic"
     UNRESOLVED = "unresolved"
 

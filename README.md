@@ -80,11 +80,11 @@ EOF
   |                             Returns structured JSON (header + line items + email overrides)
   |                             Extracts UOM per line and currency from PO header
   v
-[Stage 4] Entity Resolution ── 6-step cascade with self-learning
-  |                             exact → supplier_sku → fuzzy → embedding → Gemini semantic
-  |                             Embedding cache: local e5-base-v2 model, disk-cached
+[Stage 4] Entity Resolution ── 4-step cascade with self-learning
+  |                             exact → supplier_sku → fuzzy → Gemini semantic
+  |                             Embedding pre-filter: e5-base-v2 narrows Gemini candidates
   |                             Domain-based supplier fallback when exact email fails
-  |                             Write-back: saves learned SKU aliases to DB for future use
+  |                             Write-back: saves learned Gemini aliases to DB for future use
   v
 [Stage 5] Validation ────────── Layer 1: deterministic business rules
   |                             Layer 2: Gemini cross-validation
@@ -94,20 +94,21 @@ PipelineResult (JSON)
 
 ### Entity Resolution Cascade
 
-Each extracted SKU goes through a 6-step resolution cascade against the Supabase product catalog:
+Each extracted SKU goes through a 4-step resolution cascade against the Supabase product catalog:
 
 | Step | Method | Example | Confidence |
 |------|--------|---------|------------|
 | 1 | **Exact match** | `SKU-1` == `product.sku` | 1.0 |
 | 2 | **Supplier SKU** | `SKU-13` → normalize → `SKU13` matches `supplier_product.supplier_sku` → `SKU-1-3` | 0.95 |
 | 3 | **RapidFuzz fuzzy** | SKU-to-SKU + title-to-title scoring (threshold: 85.0) | varies |
-| 4 | **Embedding similarity** | Local `intfloat/e5-base-v2` model, cosine similarity ≥ 0.7 auto-resolves | varies |
-| 5 | **Gemini semantic** | Sends embedding top-N candidates (not full catalog) to Gemini | varies |
+| 4 | **Gemini semantic** | Pre-filtered by embedding top-N candidates, validated against catalog, must meet `auto_resolve_confidence` (0.9) | varies |
 | - | **Unresolved** | No match found — flagged as CRITICAL | 0.0 |
+
+**Embedding pre-filter**: The local `intfloat/e5-base-v2` model computes cosine similarity to narrow candidates before Gemini — it does not auto-resolve SKUs. Passage text is enriched with known supplier aliases to improve similarity scoring.
 
 **Supplier resolution** also has a fallback: if the sender email doesn't match any supplier exactly, the pipeline extracts the domain and looks for a single supplier on that domain (confidence 0.85).
 
-**Self-learning**: When a SKU is resolved via embedding or Gemini (confidence ≥ 0.7), the alias is written back to `supplier_product` so future emails resolve it instantly via step 2. Learned aliases are also baked into the embedding passage text, improving semantic matching over time.
+**Self-learning**: When a SKU is resolved via Gemini (confidence ≥ 0.7), the alias is written back to `supplier_product` so future emails resolve it instantly via step 2. Write-back only updates `supplier_sku` — existing `price_per_unit` values are preserved.
 
 ### Validation Rules
 
@@ -115,22 +116,24 @@ Each extracted SKU goes through a 6-step resolution cascade against the Supabase
 
 | Category | Severity | Trigger |
 |----------|----------|---------|
-| `unknown_sku` | CRITICAL | SKU unresolved after all 6 cascade steps |
-| `unknown_supplier` | CRITICAL | Sender email not in supplier table |
+| `unknown_sku` | CRITICAL | SKU unresolved after all cascade steps |
+| `unknown_supplier` | CRITICAL | Sender email not in supplier table — blocks all lines |
 | `quantity_mismatch` | WARNING/CRITICAL | PO qty differs from DB; CRITICAL if >5x change |
 | `date_in_past` | WARNING | Delivery date is before today |
 | `missing_date` | WARNING | No delivery date on line |
 | `missing_price` | WARNING | No total price on line |
 | `uom_mismatch` | WARNING | Multiple different units of measure across lines |
 | `supplier_domain_match` | WARNING | Supplier resolved by domain only (not exact email) |
-| `sku_alias_resolved` | INFO | SKU matched via supplier_sku, fuzzy, embedding, or Gemini |
+| `sku_alias_resolved` | INFO | SKU matched via supplier_sku, fuzzy, or Gemini |
 | `email_override_applied` | INFO | Email body changed a field (date or quantity) |
 | `new_po_line` | INFO | Product not in existing PO lines |
 | `missing_uom` | INFO | No unit of measure on line |
 
 **Layer 2** (Gemini cross-validation): reviews all Layer 1 findings and extraction data, flags anything missed.
 
-Lines with CRITICAL findings are marked `ready_for_db = False` and require human review.
+Lines with CRITICAL findings are marked `ready_for_db = False` and require human review. Global criticals (unknown supplier, Layer-2 global findings) block all lines.
+
+**Proposed actions**: After validation, the pipeline generates a `proposed_actions` list — concrete DB operations (`create_po`, `create_line`, `update_qty`, `update_date`, `no_change`, `review`) by comparing validated lines against current DB state.
 
 ## Project Structure
 
@@ -142,8 +145,8 @@ po_processor/
 ├── models/
 │   ├── database.py                # Pydantic models for Supabase tables
 │   ├── extraction.py              # ExtractionResult, ExtractedLineItem (+UOM), EmailOverride
-│   ├── resolution.py              # EntityResolutionResult, ResolvedSKU, MatchType (6 types)
-│   └── validation.py              # ValidationResult, ReviewItem, ReviewSeverity
+│   ├── resolution.py              # EntityResolutionResult, ResolvedSKU, MatchType (5 types)
+│   └── validation.py              # ValidationResult, ReviewItem, ProposedAction, ActionType
 ├── db/
 │   └── client.py                  # Typed Supabase wrapper (reads + writes + alias upsert)
 ├── pipeline/
@@ -151,7 +154,7 @@ po_processor/
 │   ├── format_router.py           # MIME routing, Docling conversion
 │   ├── extractor.py               # Gemini multimodal extraction
 │   ├── embedding_cache.py         # Product embedding cache (e5-base-v2, disk-cached)
-│   ├── entity_resolver.py         # 6-step SKU resolution cascade + write-back
+│   ├── entity_resolver.py         # 4-step SKU resolution cascade + write-back
 │   ├── validator.py               # Business rules + Gemini cross-check
 │   └── orchestrator.py            # Pipeline coordinator
 ├── prompts/
@@ -167,12 +170,13 @@ po_processor/
 │   └── display.py                 # Rich terminal output (progress bars, tables)
 └── tests/
     ├── conftest.py                # Shared fixtures, mock DB, sample data
-    ├── test_email_parser.py       # 7 tests
+    ├── test_email_parser.py       # 10 tests
     ├── test_format_router.py      # 5 tests
     ├── test_extractor.py          # 5 tests
-    ├── test_entity_resolver.py    # 18 tests (incl. embedding, domain, write-back)
-    ├── test_validator.py          # 11 tests (incl. UOM, domain match)
+    ├── test_entity_resolver.py    # 20 tests (incl. Gemini validation, domain, write-back)
+    ├── test_validator.py          # 18 tests (incl. actions, unknown supplier, L2 blocking)
     ├── test_orchestrator.py       # 2 tests
+    ├── test_redteam.py            # 22 tests
     └── test_stress.py             # 11 tests
 ```
 
@@ -266,11 +270,11 @@ All settings are in `po_processor/config.py` as a frozen dataclass:
 | `fuzzy_title_threshold` | `70.0` | RapidFuzz title matching threshold |
 | `embedding_model` | `intfloat/e5-base-v2` | Sentence-transformer model for embedding resolution |
 | `embedding_top_n` | `30` | Number of embedding candidates to consider |
-| `embedding_similarity_threshold` | `0.7` | Cosine similarity threshold for auto-resolve via embedding |
+| `embedding_similarity_threshold` | `0.7` | Cosine similarity threshold for embedding pre-filter candidates |
 | `embedding_cache_dir` | `""` (auto) | Disk cache directory for embeddings (default: `.embedding_cache/`) |
 | `gemini_writeback_min_confidence` | `0.7` | Min confidence to write-back learned SKU alias to DB |
 | `quantity_extreme_multiplier` | `5.0` | Qty change ratio above this = CRITICAL |
-| `auto_resolve_confidence` | `0.9` | Min confidence for auto-resolution |
+| `auto_resolve_confidence` | `0.9` | Min confidence for Gemini semantic resolution to be accepted |
 | `gemini_max_retries` | `3` | Max Gemini API retries |
 | `po_reference_prefix` | `PO-` | Prepended to raw PO reference for DB lookup |
 
@@ -304,7 +308,7 @@ Pipeline stages are decorated with `@observe()` — when Langfuse keys are confi
 ## Tests
 
 ```bash
-# All 59 tests
+# All 97 tests
 .venv/bin/python -m pytest po_processor/tests/ -v
 
 # Just stress tests

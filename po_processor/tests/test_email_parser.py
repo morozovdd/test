@@ -57,3 +57,21 @@ def test_parse_eml_custom_sender(tmp_path):
     )
     result = parse_eml(eml_path)
     assert result.sender_email == "small@supplier.com"
+
+
+# ── RFC edge cases (Fix #7) ──────────────────────────────
+
+
+def test_extract_email_address_quoted_name():
+    """Quoted display name with special chars."""
+    assert _extract_email_address('"Doe, John" <john@example.com>') == "john@example.com"
+
+
+def test_extract_email_address_empty():
+    """Empty string returns empty."""
+    assert _extract_email_address("") == ""
+
+
+def test_extract_email_address_no_angle_brackets():
+    """Plain email without angle brackets."""
+    assert _extract_email_address("plain@example.com") == "plain@example.com"

@@ -13,12 +13,25 @@ from po_processor.pipeline.orchestrator import run_pipeline
 
 
 def _setup_logging(verbose: bool) -> None:
-    log_level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+    if verbose:
+        # Verbose: show our logs at DEBUG, third-party at WARNING
+        logging.basicConfig(
+            level=logging.WARNING,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            stream=sys.stderr,
+        )
+        logging.getLogger("po_processor").setLevel(logging.DEBUG)
+    else:
+        # Default: suppress all log output, let Rich display handle user feedback
+        logging.basicConfig(
+            level=logging.WARNING,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+            stream=sys.stderr,
+        )
+
+    # Silence noisy third-party loggers that spam tracebacks
+    for noisy in ("opentelemetry", "openinference", "google_genai", "sentence_transformers", "docling"):
+        logging.getLogger(noisy).setLevel(logging.CRITICAL)
 
 
 def _cmd_process(args: argparse.Namespace) -> None:
@@ -36,36 +49,35 @@ def _cmd_process(args: argparse.Namespace) -> None:
 
     init_langfuse(settings)
 
-    result = run_pipeline(eml_path, settings=settings)
+    use_json = args.json
 
-    # Rich output if requested
-    if args.rich:
-        from po_processor.cli.display import print_single_run_result
-        print_single_run_result(result)
-    else:
+    if use_json:
+        # JSON-only mode: run pipeline silently, output JSON to stdout
+        result = run_pipeline(eml_path, settings=settings)
+
         output_json = result.to_json(indent=2)
         if args.output:
-            output_path = Path(args.output)
-            output_path.write_text(output_json)
-            print(f"Results written to {output_path}", file=sys.stderr)
+            Path(args.output).write_text(output_json)
+            print(f"Results written to {args.output}", file=sys.stderr)
         else:
             print(output_json)
 
-    # Print summary to stderr
-    if result.validation:
-        print(f"\n{'='*60}", file=sys.stderr)
-        print(f"SUMMARY: {result.validation.summary}", file=sys.stderr)
-        print(f"{'='*60}", file=sys.stderr)
+        if result.error:
+            sys.exit(1)
+    else:
+        # Interactive Rich mode (default)
+        from po_processor.cli.display import run_pipeline_interactive, console
 
-        if result.validation.lines_need_review > 0:
-            print("\nItems needing human review:", file=sys.stderr)
-            for ri in result.validation.review_items:
-                if ri.severity.value == "critical":
-                    print(f"  [CRITICAL] {ri.description}", file=sys.stderr)
+        result = run_pipeline_interactive(eml_path, settings)
 
-    if result.error:
-        print(f"\nERROR: {result.error}", file=sys.stderr)
-        sys.exit(1)
+        # Save JSON output if requested
+        if args.output:
+            output_json = result.to_json(indent=2)
+            Path(args.output).write_text(output_json)
+            console.print(f"\n[dim]Results saved to {args.output}[/dim]")
+
+        if result.error:
+            sys.exit(1)
 
 
 def _cmd_stress_test(args: argparse.Namespace) -> None:
@@ -109,6 +121,37 @@ def _cmd_stress_test(args: argparse.Namespace) -> None:
     display.finish(results, mode=args.mode, seed=args.seed)
 
 
+def _cmd_red_team(args: argparse.Namespace) -> None:
+    """Handle the 'red-team' subcommand."""
+    _setup_logging(args.verbose)
+
+    settings = Settings()
+    if args.model:
+        settings = Settings(gemini_model=args.model)
+
+    # Skip Langfuse for red-team — too many Gemini calls, exporter timeouts cause hangs
+
+    output_dir = Path(args.output_dir)
+
+    from po_processor.redteam.display import RedTeamDisplay
+    from po_processor.redteam.runner import run_red_team
+
+    display = RedTeamDisplay()
+
+    session = run_red_team(
+        num_rounds=args.rounds,
+        scenarios_per_round=args.scenarios,
+        settings=settings,
+        output_dir=output_dir,
+        on_round_start=display.on_round_start,
+        on_scenario_start=display.on_scenario_start,
+        on_scenario_end=display.on_scenario_end,
+        on_round_end=display.on_round_end,
+    )
+
+    display.finish(session)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Process purchase order emails and extract structured data"
@@ -121,10 +164,12 @@ def main():
         help="Process a single .eml file",
     )
     process_parser.add_argument("eml_path", type=str, help="Path to .eml file")
-    process_parser.add_argument("-o", "--output", type=str, default=None, help="Output JSON file path")
-    process_parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
+    process_parser.add_argument("-o", "--output", type=str, default=None, help="Save JSON output to file")
+    process_parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose debug logging")
     process_parser.add_argument("--model", type=str, default=None, help="Override Gemini model")
-    process_parser.add_argument("--rich", action="store_true", help="Use Rich terminal output")
+    process_parser.add_argument("--json", action="store_true", help="Output raw JSON only (no Rich display)")
+    # Keep --rich for backward compat (it's now the default, so it's a no-op)
+    process_parser.add_argument("--rich", action="store_true", help=argparse.SUPPRESS)
     process_parser.set_defaults(func=_cmd_process)
 
     # ── stress-test subcommand ───────────────────────────────
@@ -139,6 +184,18 @@ def main():
     stress_parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
     stress_parser.add_argument("--model", type=str, default=None, help="Override Gemini model")
     stress_parser.set_defaults(func=_cmd_stress_test)
+
+    # ── red-team subcommand ──────────────────────────────────
+    redteam_parser = subparsers.add_parser(
+        "red-team",
+        help="Run adversarial red team testing against the pipeline",
+    )
+    redteam_parser.add_argument("--rounds", type=int, default=3, help="Number of adversarial rounds (default: 3)")
+    redteam_parser.add_argument("--scenarios", type=int, default=5, help="Scenarios per round (default: 5)")
+    redteam_parser.add_argument("--output-dir", type=str, default="redteam_results", help="Output directory (default: redteam_results)")
+    redteam_parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose logging")
+    redteam_parser.add_argument("--model", type=str, default=None, help="Override Gemini model")
+    redteam_parser.set_defaults(func=_cmd_red_team)
 
     args = parser.parse_args()
 

@@ -4,7 +4,7 @@ SKU resolution cascade:
   1. Exact match: raw_sku == product.sku
   2. Supplier SKU lookup: raw_sku matches supplier_product.supplier_sku (exact + normalized)
   3. RapidFuzz fuzzy match: SKU-to-SKU + title-to-title scoring
-  4. Gemini semantic fallback: for truly ambiguous cases
+  4. Gemini semantic fallback: embedding pre-filter + AI reasoning
 """
 
 from __future__ import annotations
@@ -216,36 +216,6 @@ def _resolve_sku_fuzzy(
     return None
 
 
-def _resolve_sku_embedding(
-    raw_sku: str,
-    raw_title: str | None,
-    embedding_cache: "ProductEmbeddingCache",
-    settings: Settings,
-) -> ResolvedSKU | None:
-    """Step 3.5: Embedding similarity match."""
-    results = embedding_cache.find_similar(raw_sku, raw_title, top_n=1)
-    if not results:
-        return None
-
-    product_id, similarity = results[0]
-    if similarity >= settings.embedding_similarity_threshold:
-        products = embedding_cache.get_products([product_id])
-        if products:
-            product = products[0]
-            return ResolvedSKU(
-                raw_sku=raw_sku,
-                resolved_product_id=product.id,
-                resolved_product_sku=product.sku,
-                match_type=MatchType.EMBEDDING,
-                match_confidence=round(similarity, 3),
-                match_explanation=(
-                    f"Embedding similarity match: '{raw_sku}' → '{product.sku}' "
-                    f"(similarity={similarity:.3f})"
-                ),
-            )
-    return None
-
-
 def _resolve_sku_gemini(
     raw_sku: str,
     raw_title: str | None,
@@ -302,12 +272,34 @@ If no confident match exists, respond with:
             data = json.loads(response.text)
 
             if data.get("product_id") is not None:
+                returned_id = data["product_id"]
+                confidence = float(data.get("confidence", 0.7))
+
+                # Validate product_id exists in catalog
+                products_by_id = {p.id: p for p in products}
+                catalog_product = products_by_id.get(returned_id)
+                if catalog_product is None:
+                    logger.warning(
+                        "Gemini returned non-existent product_id=%s for SKU '%s', ignoring",
+                        returned_id, raw_sku,
+                    )
+                    return None
+
+                # Enforce minimum confidence threshold
+                if confidence < settings.auto_resolve_confidence:
+                    logger.info(
+                        "Gemini match for SKU '%s' below auto_resolve threshold (%.2f < %.2f), ignoring",
+                        raw_sku, confidence, settings.auto_resolve_confidence,
+                    )
+                    return None
+
+                # Use canonical SKU from catalog, not LLM output
                 return ResolvedSKU(
                     raw_sku=raw_sku,
-                    resolved_product_id=data["product_id"],
-                    resolved_product_sku=data.get("product_sku"),
+                    resolved_product_id=returned_id,
+                    resolved_product_sku=catalog_product.sku,
                     match_type=MatchType.GEMINI_SEMANTIC,
-                    match_confidence=float(data.get("confidence", 0.7)),
+                    match_confidence=confidence,
                     match_explanation=f"Gemini semantic match: {data.get('explanation', '')}",
                 )
             return None
@@ -332,13 +324,13 @@ def _write_back_supplier_sku(
     """Write learned SKU alias back to supplier_product table.
 
     Only writes when:
-    - match_type is GEMINI_SEMANTIC or EMBEDDING
+    - match_type is GEMINI_SEMANTIC
     - supplier is known
     - confidence >= threshold
     - product resolved
     - no existing supplier_product row with a non-null supplier_sku for this pair
     """
-    if resolved_sku.match_type not in (MatchType.GEMINI_SEMANTIC, MatchType.EMBEDDING):
+    if resolved_sku.match_type != MatchType.GEMINI_SEMANTIC:
         return
     if supplier_id is None or resolved_sku.resolved_product_id is None:
         return
@@ -381,6 +373,7 @@ def resolve_entities(
     client: genai.Client,
     settings: Settings,
     embedding_cache: ProductEmbeddingCache | None = None,
+    skip_writeback: bool = False,
 ) -> EntityResolutionResult:
     """Run the full entity resolution pipeline."""
     # Load all reference data from DB
@@ -455,14 +448,6 @@ def resolve_entities(
             resolved_skus.append(result)
             continue
 
-        # Step 3.5: Embedding similarity match
-        if embedding_cache is not None:
-            result = _resolve_sku_embedding(raw_sku, line.title, embedding_cache, settings)
-            if result:
-                logger.info("SKU '%s' → embedding match → %s (conf=%.3f)", raw_sku, result.resolved_product_sku, result.match_confidence)
-                resolved_skus.append(result)
-                continue
-
         # Step 4: Gemini semantic fallback (pre-filtered by embeddings if available)
         result = _resolve_sku_gemini(raw_sku, line.title, products, client, settings, embedding_cache)
         if result:
@@ -484,14 +469,15 @@ def resolve_entities(
         )
 
     # ── Write-back learned aliases ────────────────────────────
-    for rsku in resolved_skus:
-        _write_back_supplier_sku(
-            rsku,
-            resolved_supplier.resolved_supplier_id,
-            supplier_products,
-            db,
-            settings,
-        )
+    if not skip_writeback:
+        for rsku in resolved_skus:
+            _write_back_supplier_sku(
+                rsku,
+                resolved_supplier.resolved_supplier_id,
+                supplier_products,
+                db,
+                settings,
+            )
 
     return EntityResolutionResult(
         supplier=resolved_supplier,

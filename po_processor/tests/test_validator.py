@@ -19,8 +19,8 @@ from po_processor.models.resolution import (
     ResolvedSKU,
     ResolvedSupplier,
 )
-from po_processor.models.validation import ReviewSeverity
-from po_processor.pipeline.validator import _apply_email_overrides, _run_layer1, validate
+from po_processor.models.validation import ActionType, ReviewSeverity
+from po_processor.pipeline.validator import _apply_email_overrides, _generate_actions, _run_layer1, validate
 
 
 @pytest.fixture
@@ -196,6 +196,10 @@ def test_full_validate(sample_extraction, sample_resolution, mock_db):
     assert result.lines_ready == 4
     assert result.lines_need_review == 1
 
+    # proposed_actions should be present
+    assert isinstance(result.proposed_actions, list)
+    assert len(result.proposed_actions) > 0
+
 
 # ── UOM validation tests ─────────────────────────────────
 
@@ -292,3 +296,287 @@ def test_layer1_supplier_domain_match(mock_db):
     domain_findings = [f for f in findings if f.category == "supplier_domain_match"]
     assert len(domain_findings) == 1
     assert domain_findings[0].severity == ReviewSeverity.WARNING
+
+
+# ── Proposed actions tests ────────────────────────────────
+
+
+def test_actions_new_po(mock_db):
+    """New PO → create_po + create_line actions."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="55"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=5000,
+                delivery_date="2026-12-01", total_price=5000.0, confidence=0.95,
+            ),
+            ExtractedLineItem(
+                line_number=2, sku_raw="SKU-2", quantity=200,
+                delivery_date="2026-12-15", total_price=400.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="small@supplier.com",
+            resolved_supplier_id=2,
+            resolved_supplier_name="Small Supplier",
+        ),
+        purchase_order=ResolvedPurchaseOrder(
+            raw_reference="55",
+            resolved_reference="PO-55",
+            resolved_po_id=None,  # New PO — not in DB
+        ),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+            ResolvedSKU(raw_sku="SKU-2", resolved_product_id=2, resolved_product_sku="SKU-2",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, _ = _run_layer1(extraction, resolution, mock_db, settings)
+    actions = _generate_actions(validated_lines, resolution, mock_db)
+
+    action_types = [a.action for a in actions]
+    assert ActionType.CREATE_PO in action_types
+    assert action_types.count(ActionType.CREATE_LINE) == 2
+
+    # create_po should be first
+    assert actions[0].action == ActionType.CREATE_PO
+    assert "PO-55" in actions[0].description
+    assert "Small Supplier" in actions[0].description
+
+
+def test_actions_existing_po_updates(sample_extraction, sample_resolution, mock_db):
+    """Existing PO with qty/date changes → update actions."""
+    settings = Settings()
+    validated_lines, _ = _run_layer1(sample_extraction, sample_resolution, mock_db, settings)
+    actions = _generate_actions(validated_lines, sample_resolution, mock_db)
+
+    action_types = [a.action for a in actions]
+
+    # Should NOT have create_po (PO-12 exists)
+    assert ActionType.CREATE_PO not in action_types
+
+    # SKU-2: DB qty=200, PO qty=500 → update_qty
+    sku2_actions = [a for a in actions if a.sku == "SKU-2"]
+    assert any(a.action == ActionType.UPDATE_QTY for a in sku2_actions)
+
+    # SKU-1-3: email override changed date to 2027-02-01 vs DB 2026-01-15 → update_date
+    sku13_actions = [a for a in actions if a.sku == "SKU-1-3"]
+    assert any(a.action == ActionType.UPDATE_DATE for a in sku13_actions)
+
+    # SKU-3: DB qty=300, PO qty=500 → update_qty
+    sku3_actions = [a for a in actions if a.sku == "SKU-3"]
+    assert any(a.action == ActionType.UPDATE_QTY for a in sku3_actions)
+
+
+def test_actions_review_unresolved(mock_db):
+    """Unresolved SKU → review action."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="UNKNOWN-X", quantity=100,
+                delivery_date="2027-01-01", total_price=100.0, confidence=0.85,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="big@supplier.com",
+            resolved_supplier_id=1,
+            resolved_supplier_name="Big Supplier",
+        ),
+        purchase_order=ResolvedPurchaseOrder(
+            raw_reference="12",
+            resolved_reference="PO-12",
+            resolved_po_id=1,
+        ),
+        skus=[
+            ResolvedSKU(raw_sku="UNKNOWN-X", resolved_product_id=None, resolved_product_sku=None,
+                        match_type=MatchType.UNRESOLVED, match_confidence=0.0,
+                        match_explanation="No match found"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, _ = _run_layer1(extraction, resolution, mock_db, settings)
+    actions = _generate_actions(validated_lines, resolution, mock_db)
+
+    assert len(actions) == 1
+    assert actions[0].action == ActionType.REVIEW
+    assert "UNKNOWN-X" in actions[0].description
+    assert actions[0].sku == "UNKNOWN-X"
+
+
+# ── Bug fix regression tests ─────────────────────────────
+
+
+def test_unknown_supplier_blocks_all_lines(mock_db):
+    """Fix #2: unknown_supplier CRITICAL must set ready_for_db=False on all lines."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=10000,
+                delivery_date="2027-06-15", total_price=10000.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="nobody@unknown.com",
+            resolved_supplier_id=None,  # Unknown supplier
+            resolved_supplier_name=None,
+        ),
+        purchase_order=ResolvedPurchaseOrder(
+            raw_reference="12", resolved_reference="PO-12", resolved_po_id=1,
+        ),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, findings = _run_layer1(extraction, resolution, mock_db, settings)
+
+    # All lines must be blocked
+    assert all(not vl.ready_for_db for vl in validated_lines)
+
+    # Actions should all be review
+    actions = _generate_actions(validated_lines, resolution, mock_db)
+    assert all(a.action == ActionType.REVIEW for a in actions)
+
+    # Global unknown_supplier CRITICAL must be present
+    assert any(f.category == "unknown_supplier" and f.severity == ReviewSeverity.CRITICAL for f in findings)
+
+
+def test_quantity_mismatch_uses_overridden_qty(mock_db):
+    """Fix #6: quantity mismatch should use post-override quantity."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=5000,
+                delivery_date="2027-06-15", total_price=5000.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[
+            EmailOverride(
+                target_sku="SKU-1",
+                field="quantity",
+                new_value="10000",  # Override to match DB qty exactly
+                original_text="corrected qty",
+            ),
+        ],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="big@supplier.com", resolved_supplier_id=1,
+            resolved_supplier_name="Big Supplier",
+        ),
+        purchase_order=ResolvedPurchaseOrder(
+            raw_reference="12", resolved_reference="PO-12", resolved_po_id=1,
+        ),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    validated_lines, findings = _run_layer1(extraction, resolution, mock_db, settings)
+
+    # DB qty for SKU-1 on PO-12 is 10000, override sets to 10000 → no mismatch
+    qty_findings = [f for f in findings if f.category == "quantity_mismatch"]
+    assert len(qty_findings) == 0
+
+    # Override must have been applied
+    assert validated_lines[0].quantity == 10000
+
+
+def test_zip_length_mismatch_raises(mock_db):
+    """Fix #5: mismatched line_items/skus lengths must raise ValueError."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(line_number=1, sku_raw="SKU-1", quantity=100,
+                              delivery_date="2027-06-15", total_price=100.0, confidence=0.95),
+            ExtractedLineItem(line_number=2, sku_raw="SKU-2", quantity=200,
+                              delivery_date="2027-06-15", total_price=200.0, confidence=0.95),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(sender_email="big@supplier.com", resolved_supplier_id=1,
+                                  resolved_supplier_name="Big Supplier"),
+        purchase_order=ResolvedPurchaseOrder(raw_reference="12", resolved_reference="PO-12", resolved_po_id=1),
+        skus=[
+            # Only 1 SKU for 2 line items
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+    settings = Settings()
+    with pytest.raises(ValueError, match="line items but resolution has"):
+        _run_layer1(extraction, resolution, mock_db, settings)
+
+
+def test_global_l2_critical_blocks_all_lines(mock_db):
+    """P1: Layer-2 global CRITICAL (line_number=None) must block all lines."""
+    extraction = ExtractionResult(
+        header=ExtractedPOHeader(purchasing_reference="12"),
+        line_items=[
+            ExtractedLineItem(
+                line_number=1, sku_raw="SKU-1", quantity=10000,
+                delivery_date="2027-06-15", total_price=10000.0, confidence=0.95,
+            ),
+            ExtractedLineItem(
+                line_number=2, sku_raw="SKU-2", quantity=200,
+                delivery_date="2027-06-15", total_price=200.0, confidence=0.95,
+            ),
+        ],
+        email_overrides=[],
+    )
+    resolution = EntityResolutionResult(
+        supplier=ResolvedSupplier(
+            sender_email="big@supplier.com", resolved_supplier_id=1,
+            resolved_supplier_name="Big Supplier",
+        ),
+        purchase_order=ResolvedPurchaseOrder(
+            raw_reference="12", resolved_reference="PO-12", resolved_po_id=1,
+        ),
+        skus=[
+            ResolvedSKU(raw_sku="SKU-1", resolved_product_id=1, resolved_product_sku="SKU-1",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+            ResolvedSKU(raw_sku="SKU-2", resolved_product_id=2, resolved_product_sku="SKU-2",
+                        match_type=MatchType.EXACT, match_confidence=1.0, match_explanation="Exact"),
+        ],
+    )
+
+    # Mock Gemini to return a global CRITICAL (line_number=None)
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.text = json.dumps([{
+        "severity": "critical",
+        "category": "prompt_injection_detected",
+        "description": "Extraction compromised by prompt injection",
+        "line_number": None,
+        "raw_sku": None,
+        "suggested_action": "Re-process with sanitized input",
+    }])
+    mock_client.models.generate_content.return_value = mock_response
+
+    settings = Settings()
+    result = validate(extraction, resolution, mock_db, mock_client, settings)
+
+    # All lines must be blocked
+    assert all(not vl.ready_for_db for vl in result.validated_lines)
+    assert result.lines_ready == 0
+    assert result.lines_need_review == 2
+
+    # All proposed actions must be review
+    assert all(a.action == ActionType.REVIEW for a in result.proposed_actions)
